@@ -5,16 +5,25 @@
 //! Pages do not call the app; they queue `Action`s that the app carries out
 //! once the page's method returns.
 
-use std::io;
+use crate::{
+    apps::{AppsPage, LinuxApkApi, LinuxVpnApi, SysfsTorchApi},
+    docker::{CliContainerApi, CurlDockerHubApi, DockerPage, CONFIG_PATH},
+    files::FilesPage,
+    services::{LinuxSystemApi, SystemPage},
+    terminal_ui::{
+        map_volume_key, Clipboard, SnippetBar, TabManager, TermFonts, TermToolbar, ToolbarAction,
+    },
+};
+use std::{io, path::PathBuf};
 
 use i14_config::{Config, CHARGE_LIMITS, TIMEOUTS};
 use i14_sys::LocalTime;
 
 use crate::bt::state::{ACCEPT_RECT, REJECT_RECT};
 use crate::bt::Bluetooth;
-use crate::canvas::{Canvas, Rgb};
+use crate::canvas::{Canvas, Rgb, Rotation};
 use crate::font::Font;
-use crate::input::{Gesture, Key, KeyName};
+use crate::input::{Gesture, Key, KeyName, VolumeButton, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
 use crate::status::{address_of, palette, Battery};
 use crate::term::Session;
 use crate::vt::{Cell, Color, BOLD, REVERSE};
@@ -194,6 +203,9 @@ pub trait Env {
     fn local_time(&self) -> LocalTime;
     fn battery(&self) -> Battery;
     fn battery_level(&self) -> String;
+    fn charge_status(&self) -> Option<i14_config::charge_status::ChargeStatus> {
+        crate::status::Paths::default().status(self.monotonic())
+    }
     fn addresses(&self) -> Vec<(String, String)>;
     fn free(&self, path: &str) -> String;
     fn uptime(&self) -> i64;
@@ -202,24 +214,62 @@ pub trait Env {
     fn data_dir(&self) -> String;
 }
 
-pub struct Fonts {
+pub struct Fonts<T = Font> {
     pub big: Font,
     pub mid: Font,
     pub small: Font,
-    pub term: Font,
+    pub term: T,
+}
+
+/// Page factories keep workers and device handles scoped to an open page.
+pub struct AppBackends {
+    pub system: Box<dyn Fn(i32, i32) -> SystemPage>,
+    pub docker: Box<dyn Fn(i32, i32) -> DockerPage>,
+    pub apps: Box<dyn Fn(i32, i32) -> AppsPage>,
+    pub files_dir: PathBuf,
+}
+
+impl Default for AppBackends {
+    fn default() -> Self {
+        Self {
+            system: Box::new(|w, h| SystemPage::new(w, h, Box::new(LinuxSystemApi))),
+            docker: Box::new(|w, h| {
+                DockerPage::new(
+                    w,
+                    h,
+                    CONFIG_PATH,
+                    Box::new(CurlDockerHubApi),
+                    Box::new(CliContainerApi),
+                )
+            }),
+            apps: Box::new(|w, h| {
+                AppsPage::new(
+                    w,
+                    h,
+                    Box::new(LinuxApkApi),
+                    Box::new(LinuxVpnApi),
+                    Box::new(SysfsTorchApi::new()),
+                )
+            }),
+            files_dir: DATA.into(),
+        }
+    }
 }
 
 /// Everything a page may use; the page stack itself lives in `App`.
 pub struct Ctx {
     pub width: i32,
     pub height: i32,
-    pub fonts: Fonts,
+    pub fonts: Fonts<TermFonts>,
     pub cfg: Config,
     pub wifi: Box<dyn WifiApi>,
     pub bt: Bluetooth,
     pub screen: Box<dyn Display>,
     pub env: Box<dyn Env>,
-    pub session: Option<Session>,
+    pub tabs: TabManager,
+    pub rotation: Rotation,
+    pub terminal_enabled: bool,
+    pub backends: AppBackends,
     pub dirty: bool,
     pub last_activity: f64,
     actions: Vec<Action>,
@@ -254,6 +304,10 @@ pub enum Spec {
     },
     Hidden,
     Bluetooth,
+    System,
+    Docker,
+    Apps,
+    Files,
     Settings,
     PinSet,
     Lock {
@@ -285,32 +339,6 @@ fn py_err(e: &io::Error) -> String {
     }
 }
 
-/// The page base's touch: the keyboard first, then every button; an "up" that a
-/// button took ends it. Returns the clicked button and a typed key, if any.
-fn base_touch(
-    buttons: &mut [Button],
-    kb: Option<&mut Keyboard>,
-    ev: Gesture,
-    now: f64,
-) -> (Option<usize>, Option<Key>) {
-    if let Some(kb) = kb {
-        let (handled, key) = kb.touch(ev, instant(now));
-        if handled {
-            return (None, key);
-        }
-    }
-    for (i, b) in buttons.iter_mut().enumerate() {
-        let (handled, clicked) = b.touch(ev);
-        if clicked {
-            return (Some(i), None);
-        }
-        if handled && matches!(ev, Gesture::Up(..)) {
-            return (None, None);
-        }
-    }
-    (None, None)
-}
-
 /// Buttons first (any that takes the event ends it), as the list pages do.
 fn buttons_first(buttons: &mut [Button], ev: Gesture) -> (bool, Option<usize>) {
     for (i, b) in buttons.iter_mut().enumerate() {
@@ -330,7 +358,7 @@ fn draw_buttons(buttons: &[Button], c: &mut Canvas, font: &Font) {
 
 /// Keyboard key-repeat timing runs on `Instant`; this maps the app's monotonic
 /// seconds onto one fixed origin so fake clocks in tests work too.
-fn instant(secs: f64) -> std::time::Instant {
+pub(crate) fn instant(secs: f64) -> std::time::Instant {
     use std::sync::OnceLock;
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     let origin = *ORIGIN.get_or_init(std::time::Instant::now);
@@ -348,10 +376,14 @@ pub struct Home {
     cache_at: f64,
 }
 
-const HOME_GRID: [(&str, Spec); 5] = [
+const HOME_GRID: [(&str, Spec); 9] = [
     ("Terminal", Spec::Terminal),
     ("Wi-Fi", Spec::Wifi),
     ("Bluetooth", Spec::Bluetooth),
+    ("Systeem", Spec::System),
+    ("Docker", Spec::Docker),
+    ("Apps", Spec::Apps),
+    ("Bestanden", Spec::Files),
     ("Instellingen", Spec::Settings),
     ("Aan/uit", Spec::Power),
 ];
@@ -362,8 +394,8 @@ impl Home {
             .iter()
             .enumerate()
             .map(|(i, (label, _))| {
-                let (col, row) = ((i % 2) as i32, (i / 2) as i32);
-                Button::new(rect(30 + col * 340, 900 + row * 200, 320, 170), *label)
+                let (col, row) = ((i % 3) as i32, (i / 3) as i32);
+                Button::new(rect(20 + col * 230, 890 + row * 235, 220, 210), *label)
             })
             .collect();
         Self {
@@ -480,35 +512,55 @@ impl Home {
             1,
             None,
         );
-        draw_buttons(&self.buttons, c, &f.mid);
+        for (button, (_, spec)) in self.buttons.iter().zip(&HOME_GRID) {
+            if cx.terminal_enabled || *spec != Spec::Terminal {
+                button.draw(c, &f.mid);
+            }
+        }
     }
 }
 
 pub struct TerminalPage {
     pub keyboard: Keyboard,
     pub kb_on: bool,
-    pub back: usize,
     pub drag: Option<(i32, usize, bool)>,
-    pub toggle: Button,
-    /// Python's TerminalPage has an empty `buttons` list; the toggle is separate.
-    no_buttons: Vec<Button>,
+    toolbar: TermToolbar,
+    snippets: SnippetBar,
+    snippets_on: bool,
+    clipboard: Clipboard,
+    close_tab: Button,
 }
 
 impl TerminalPage {
+    const TOOL_H: i32 = 60;
+    const SNIP_H: i32 = 80;
+
     fn new(cx: &Ctx) -> Self {
         Self {
             keyboard: Keyboard::new(cx.width, cx.height, true),
             kb_on: true,
-            back: 0,
             drag: None,
-            toggle: Button::new(rect(cx.width - 250, 8, 150, BAR_H - 16), "verberg"),
-            no_buttons: Vec::new(),
+            snippets_on: false,
+            toolbar: TermToolbar::new(Self::toolbar_rect(cx)),
+            snippets: SnippetBar::new(Self::snippet_rect(cx)),
+            clipboard: Clipboard::default(),
+            close_tab: Self::close_button(cx),
         }
+    }
+
+    fn toolbar_rect(cx: &Ctx) -> w::Rect {
+        rect(0, BAR_H, cx.width, Self::TOOL_H)
+    }
+    fn snippet_rect(cx: &Ctx) -> w::Rect {
+        rect(0, BAR_H + Self::TOOL_H, cx.width, Self::SNIP_H)
+    }
+    fn close_button(cx: &Ctx) -> Button {
+        Button::new(rect(cx.width - 270, 8, 165, BAR_H - 16), "Tab sluiten")
     }
 
     fn area(&self, cx: &Ctx) -> (i32, i32) {
         (
-            BAR_H,
+            BAR_H + Self::TOOL_H + if self.snippets_on { Self::SNIP_H } else { 0 },
             if self.kb_on {
                 self.keyboard.top()
             } else {
@@ -519,73 +571,135 @@ impl TerminalPage {
 
     pub fn size(&self, cx: &Ctx) -> (usize, usize) {
         let (top, bottom) = self.area(cx);
-        let f = &cx.fonts.term;
+        let f = cx.fonts.term.current();
         (
             floor_div(cx.width - 8, f.w as i32).max(1) as usize,
             floor_div(bottom - top - 4, f.h as i32).max(1) as usize,
         )
     }
 
+    fn layout(&mut self, cx: &mut Ctx) {
+        self.drag = None;
+        self.keyboard.resize(cx.width, cx.height);
+        self.toolbar = TermToolbar::new(Self::toolbar_rect(cx));
+        self.snippets = SnippetBar::new(Self::snippet_rect(cx));
+        self.close_tab = Self::close_button(cx);
+        let (cols, rows) = self.size(cx);
+        cx.tabs.resize_all(cols, rows);
+        cx.dirty = true;
+    }
+
+    fn rotate(&mut self, cx: &mut Ctx) {
+        cx.rotation = match cx.rotation {
+            Rotation::Portrait => Rotation::Landscape90,
+            Rotation::Landscape90 => Rotation::Portrait,
+        };
+        std::mem::swap(&mut cx.width, &mut cx.height);
+        self.layout(cx);
+    }
+
     fn show(&mut self, cx: &mut Ctx) {
         let (cols, rows) = self.size(cx);
-        match &mut cx.session {
-            Some(s) if s.alive() => s.set_size(cols, rows),
-            _ => cx.session = Some(Session::new(cols, rows, None, None)),
+        if cx.tabs.count() == 0 {
+            cx.tabs.new_tab(cols, rows);
+        } else {
+            cx.tabs.resize_all(cols, rows);
         }
     }
 
     pub fn toggle_keyboard(&mut self, cx: &mut Ctx) {
         self.kb_on = !self.kb_on;
+        self.layout(cx);
+    }
+
+    fn restart(&self, cx: &mut Ctx) {
         let (cols, rows) = self.size(cx);
-        if let Some(s) = &mut cx.session {
-            s.set_size(cols, rows);
+        if let Some(tab) = cx.tabs.active_mut() {
+            tab.session.close();
+            tab.session = Session::new(cols, rows, None, None);
+            tab.back = 0;
         }
-        cx.dirty = true;
     }
 
     fn key(&mut self, k: Key, cx: &mut Ctx) {
-        let alive = cx.session.as_ref().is_some_and(Session::alive);
-        if !alive {
-            self.show(cx);
-            return;
+        if let Some(tab) = cx.tabs.active_mut() {
+            tab.back = 0;
+            if !tab.alive() {
+                self.restart(cx);
+                return;
+            }
+            let bytes = tab.session.vt.key_bytes(&key_name(&k), k.ctrl, k.alt);
+            tab.session.write(&bytes);
         }
-        self.back = 0;
-        let s = cx.session.as_mut().unwrap();
-        let name = key_name(&k);
-        let bytes = s.vt.key_bytes(&name, k.ctrl, k.alt);
-        s.write(&bytes);
-        cx.dirty = true;
+    }
+
+    fn action(&mut self, action: ToolbarAction, cx: &mut Ctx) {
+        match action {
+            ToolbarAction::Tabs => {
+                if let Some(i) = cx.tabs.active_index() {
+                    cx.tabs.switch((i + 1) % cx.tabs.count());
+                }
+            }
+            ToolbarAction::NewTab => {
+                let (cols, rows) = self.size(cx);
+                cx.tabs.new_tab(cols, rows);
+            }
+            ToolbarAction::Rotate => self.rotate(cx),
+            ToolbarAction::Zoom => {
+                cx.fonts.term.cycle();
+                self.layout(cx);
+            }
+            ToolbarAction::Keyboard => self.toggle_keyboard(cx),
+            ToolbarAction::Snippets => {
+                self.snippets_on = !self.snippets_on;
+                self.layout(cx);
+            }
+            ToolbarAction::Copy => {
+                if let Some(tab) = cx.tabs.active() {
+                    self.clipboard.copy_last_line(&tab.session.vt);
+                }
+            }
+            ToolbarAction::Paste => {
+                if let Some(tab) = cx.tabs.active_mut() {
+                    tab.session.write(&self.clipboard.paste_bytes());
+                }
+            }
+        }
     }
 
     fn touch(&mut self, ev: Gesture, cx: &mut Ctx) {
-        self.toggle.label = if self.kb_on { "verberg" } else { "toetsen" }.into();
-        let (handled, clicked) = self.toggle.touch(ev);
-        if clicked {
-            self.toggle_keyboard(cx);
-        }
-        if handled {
+        if self.close_tab.touch(ev).1 {
+            cx.tabs.close_active();
+            if cx.tabs.count() == 0 {
+                cx.pop();
+            }
             return;
         }
-        let (top, bottom) = self.area(cx);
-        if self.kb_on {
-            let (handled, key) = self.keyboard.touch(ev, instant(cx.env.monotonic()));
-            if let Some(k) = key {
-                self.key(k, cx);
-            }
-            if handled {
+        if let Some(action) = self.toolbar.touch(ev) {
+            self.action(action, cx);
+            return;
+        }
+        if self.snippets_on {
+            if let Some(bytes) = self.snippets.touch(ev) {
+                if let Some(tab) = cx.tabs.active_mut() {
+                    tab.session.write(bytes);
+                }
                 return;
             }
         }
+        let (top, bottom) = self.area(cx);
+        let Some(tab) = cx.tabs.active_mut() else {
+            return;
+        };
         match ev {
-            Gesture::Down(_, y) if top <= y && y < bottom => {
-                self.drag = Some((y, self.back, false))
-            }
+            Gesture::Down(_, y) if top <= y && y < bottom => self.drag = Some((y, tab.back, false)),
             Gesture::Move(_, y) if self.drag.is_some() => {
                 let (y0, b0, _) = self.drag.unwrap();
-                let lines = floor_div(y - y0, cx.fonts.term.h as i32) as i64;
-                if (y - y0).abs() > w::TAP_SLOP {
-                    let limit = cx.session.as_ref().map_or(0, |s| s.vt.scrollback.len()) as i64;
-                    self.back = (b0 as i64 + lines).min(limit).max(0) as usize;
+                let lines =
+                    floor_div(y.saturating_sub(y0), cx.fonts.term.current().h as i32) as i64;
+                if y.abs_diff(y0) > w::TAP_SLOP as u32 {
+                    let limit = tab.session.vt.scrollback.len() as i64;
+                    tab.back = (b0 as i64 + lines).min(limit).max(0) as usize;
                     self.drag = Some((y0, b0, true));
                     cx.dirty = true;
                 }
@@ -593,9 +707,9 @@ impl TerminalPage {
             Gesture::Up(..) if self.drag.is_some() => {
                 let moved = self.drag.take().unwrap().2;
                 if !moved {
-                    let alive = cx.session.as_ref().is_some_and(Session::alive);
+                    let alive = tab.alive();
                     if !alive {
-                        self.show(cx);
+                        self.restart(cx);
                     } else if !self.kb_on {
                         self.toggle_keyboard(cx);
                     }
@@ -620,24 +734,25 @@ impl TerminalPage {
 
     fn draw(&mut self, c: &mut Canvas, cx: &mut Ctx) {
         let (top, bottom) = self.area(cx);
-        let f = &cx.fonts.term;
+        let f = cx.fonts.term.current();
         c.fill(0, top, cx.width, bottom - top, BLACK);
-        if let Some(s) = &cx.session {
+        if let Some(tab) = cx.tabs.active() {
+            let s = &tab.session;
             let vt = &s.vt;
-            let lines = vt.view(self.back);
+            let lines = vt.view(tab.back);
             for (r, line) in lines.iter().enumerate() {
                 draw_term_line(c, f, 4, top + 2 + r as i32 * f.h as i32, line);
             }
-            if self.back == 0 && vt.cursor_visible && s.alive() && vt.y < lines.len() {
+            if tab.back == 0 && vt.cursor_visible && s.alive() && vt.y < lines.len() {
                 let (cx_, cy) = (4 + (vt.x * f.w) as i32, top + 2 + (vt.y * f.h) as i32);
                 let ch = lines[vt.y][vt.x].ch.to_string();
                 c.text(cx_, cy, &ch, f, BLACK, TERM_FG, 1, None);
             }
-            if self.back != 0 {
+            if tab.back != 0 {
                 c.text(
                     cx.width - 200,
                     top + 4,
-                    &format!("-{} regels", self.back),
+                    &format!("-{} regels", tab.back),
                     &cx.fonts.small,
                     w::YELLOW,
                     BLACK,
@@ -671,8 +786,16 @@ impl TerminalPage {
                 None,
             );
         }
-        self.toggle.label = if self.kb_on { "verberg" } else { "toetsen" }.into();
-        self.toggle.draw(c, &cx.fonts.small);
+        self.close_tab.draw(c, &cx.fonts.small);
+        self.toolbar.set_labels(
+            cx.tabs.active().map_or("", |t| &t.title),
+            cx.fonts.term.zoom(),
+            self.kb_on,
+        );
+        self.toolbar.draw(c, &cx.fonts.small);
+        if self.snippets_on {
+            self.snippets.draw(c, &cx.fonts.small);
+        }
         if self.kb_on {
             self.keyboard.draw(c, &cx.fonts.mid);
         }
@@ -1210,15 +1333,13 @@ impl NetworkPage {
     }
 
     fn touch(&mut self, ev: Gesture, cx: &mut Ctx) {
-        let (clicked, key) = base_touch(
-            &mut self.buttons,
-            self.keyboard.as_mut(),
-            ev,
-            cx.env.monotonic(),
-        );
-        if let Some(k) = key {
-            self.key(k, cx);
+        if let (Some(field), Gesture::Down(x, y)) = (&mut self.field, ev) {
+            if field.rect.contains(x, y) {
+                field.tap(x, y, &cx.fonts.mid);
+                return;
+            }
         }
+        let (_, clicked) = buttons_first(&mut self.buttons, ev);
         if let Some(i) = clicked {
             self.click(i, cx);
         }
@@ -1265,7 +1386,8 @@ impl HiddenPage {
             focus_pw: false,
             keyboard,
             buttons: vec![
-                Button::new(rect(40, top - 120, 640, 100), "Verbinden").color(w::PANEL_HI)
+                Button::new(rect(40, top - 120, 300, 100), "toon"),
+                Button::new(rect(380, top - 120, 300, 100), "Verbinden").color(w::PANEL_HI),
             ],
         }
     }
@@ -1312,26 +1434,24 @@ impl HiddenPage {
 
     fn touch(&mut self, ev: Gesture, cx: &mut Ctx) {
         if let Gesture::Down(x, y) = ev {
-            for (i, f) in [&self.name, &self.pw].into_iter().enumerate() {
+            for (i, f) in [&mut self.name, &mut self.pw].into_iter().enumerate() {
                 let r = f.rect;
                 if r.contains(x, y) {
+                    f.tap(x, y, &cx.fonts.mid);
                     self.focus_pw = i == 1;
                     cx.dirty = true;
                     return;
                 }
             }
         }
-        let (clicked, key) = base_touch(
-            &mut self.buttons,
-            Some(&mut self.keyboard),
-            ev,
-            cx.env.monotonic(),
-        );
-        if let Some(k) = key {
-            self.key(k, cx);
-        }
-        if clicked.is_some() {
-            self.connect(cx);
+        let (_, clicked) = buttons_first(&mut self.buttons, ev);
+        match clicked {
+            Some(0) => {
+                self.pw.show = !self.pw.show;
+                self.buttons[0].label = if self.pw.show { "verberg" } else { "toon" }.into();
+            }
+            Some(1) => self.connect(cx),
+            _ => {}
         }
     }
 
@@ -1665,6 +1785,8 @@ impl BluetoothPage {
 }
 
 pub struct SettingsPage {
+    scroll: i32,
+    drag: Option<((i32, i32), i32, bool)>,
     pub buttons: Vec<Button>,
     pub message: String,
 }
@@ -1673,6 +1795,8 @@ impl SettingsPage {
     fn new() -> Self {
         let b = |y: i32, label: &str| Button::new(rect(40, BAR_H + y, 640, 100), label);
         Self {
+            scroll: 0,
+            drag: None,
             buttons: vec![
                 Button::new(rect(40, BAR_H + 90, 150, 100), "-").scale(2),
                 Button::new(rect(530, BAR_H + 90, 150, 100), "+").scale(2),
@@ -1721,16 +1845,17 @@ impl SettingsPage {
         };
     }
 
-    fn brightness(&mut self, delta: i64, cx: &mut Ctx) {
+    fn brightness(delta: i64, cx: &mut Ctx) {
         let value = (cx.cfg.data.brightness as i64 + delta).clamp(5, 255);
-        cx.cfg.update(|s| s.brightness = value as u8);
-        cx.screen.set_brightness(value);
+        if cx.cfg.update(|s| s.brightness = value as u8) {
+            cx.screen.set_brightness(value);
+        }
     }
 
     fn click(&mut self, i: usize, cx: &mut Ctx) {
         match i {
-            0 => self.brightness(-25, cx),
-            1 => self.brightness(25, cx),
+            0 => Self::brightness(-25, cx),
+            1 => Self::brightness(25, cx),
             2 => {
                 let next = next_in(&TIMEOUTS, cx.cfg.data.timeout);
                 cx.cfg.update(|s| s.timeout = next);
@@ -1761,22 +1886,53 @@ impl SettingsPage {
         }
     }
 
+    fn touch(&mut self, ev: Gesture, cx: &mut Ctx) {
+        match ev {
+            Gesture::Down(x, y) if y >= BAR_H && y < cx.height => {
+                self.drag = Some(((x, y), self.scroll, false))
+            }
+            Gesture::Move(x, y) => {
+                if let Some(((x0, y0), offset, moved)) = self.drag {
+                    if moved || x0.abs_diff(x).max(y0.abs_diff(y)) > w::TAP_SLOP as u32 {
+                        let next = (offset.saturating_add(y0.saturating_sub(y)))
+                            .clamp(0, (BAR_H + 1750 - cx.height).max(0));
+                        for button in &mut self.buttons {
+                            button.pressed = false;
+                            button.rect.y += self.scroll - next;
+                        }
+                        self.scroll = next;
+                        self.drag = Some(((x0, y0), offset, true));
+                        return;
+                    }
+                }
+            }
+            Gesture::Up(x, y) => {
+                if self.drag.take().is_none_or(|((x0, y0), _, moved)| {
+                    !(BAR_H..cx.height).contains(&y)
+                        || moved
+                        || x0.abs_diff(x).max(y0.abs_diff(y)) > w::TAP_SLOP as u32
+                }) {
+                    for button in &mut self.buttons {
+                        button.pressed = false;
+                    }
+                    return;
+                }
+            }
+            _ => return,
+        }
+        if let (_, Some(i)) = buttons_first(&mut self.buttons, ev) {
+            self.click(i, cx);
+        }
+    }
+
     fn draw(&mut self, c: &mut Canvas, cx: &mut Ctx) {
         let f = &cx.fonts;
-        c.text(
-            40,
-            BAR_H + 30,
-            "Helderheid",
-            &f.small,
-            w::DIM,
-            w::BG,
-            1,
-            None,
-        );
+        let y = BAR_H - self.scroll;
+        c.text(40, y + 30, "Helderheid", &f.small, w::DIM, w::BG, 1, None);
         let value = cx.cfg.data.brightness as i32;
-        c.fill(210, BAR_H + 125, 300, 30, w::PANEL);
-        c.fill(210, BAR_H + 125, 300 * value / 255, 30, w::ACCENT);
-        c.text(40, BAR_H + 250, "Scherm", &f.small, w::DIM, w::BG, 1, None);
+        c.fill(210, y + 125, 300, 30, w::PANEL);
+        c.fill(210, y + 125, 300 * value / 255, 30, w::ACCENT);
+        c.text(40, y + 250, "Scherm", &f.small, w::DIM, w::BG, 1, None);
         let lock = format!(
             "Vergrendeling: {}",
             if cx.cfg.has_pin() {
@@ -1785,11 +1941,11 @@ impl SettingsPage {
                 "geen pincode"
             }
         );
-        c.text(40, BAR_H + 430, &lock, &f.small, w::DIM, w::BG, 1, None);
-        c.text(40, BAR_H + 740, "Opslag", &f.small, w::DIM, w::BG, 1, None);
+        c.text(40, y + 430, &lock, &f.small, w::DIM, w::BG, 1, None);
+        c.text(40, y + 1520, "Opslag", &f.small, w::DIM, w::BG, 1, None);
         c.text(
             40,
-            BAR_H + 780,
+            y + 1580,
             &format!("Linux: {}", cx.env.free("/")),
             &f.mid,
             w::FG,
@@ -1799,7 +1955,7 @@ impl SettingsPage {
         );
         c.text(
             40,
-            BAR_H + 820,
+            y + 1640,
             &format!("userdata: {}", cx.env.free("/mnt/data")),
             &f.mid,
             w::FG,
@@ -1809,7 +1965,7 @@ impl SettingsPage {
         );
         c.text(
             40,
-            BAR_H + 900,
+            y + 745,
             "Zonder pincode kan iedereen met de telefoon",
             &f.small,
             w::DIM,
@@ -1819,7 +1975,7 @@ impl SettingsPage {
         );
         c.text(
             40,
-            BAR_H + 930,
+            y + 780,
             "de terminal (root) gebruiken.",
             &f.small,
             w::DIM,
@@ -1829,7 +1985,7 @@ impl SettingsPage {
         );
         c.text(
             40,
-            BAR_H + 1000,
+            y + 1000,
             "Accu (regeling iedere minuut)",
             &f.small,
             w::DIM,
@@ -1837,16 +1993,31 @@ impl SettingsPage {
             1,
             None,
         );
-        let limit = cx.cfg.data.charge_limit as i32;
-        let band = format!(
-            "Schatting op rustspanning; band ~{}-{}%.",
-            limit - 10,
-            limit
-        );
-        c.text(40, BAR_H + 1290, &band, &f.small, w::DIM, w::BG, 1, None);
+        let status = cx.env.charge_status();
+        let (mode, capacity) = gauge_info(status.as_ref());
         c.text(
             40,
-            BAR_H + 1330,
+            y + 1290,
+            &mode,
+            &f.small,
+            w::DIM,
+            w::BG,
+            1,
+            Some(cx.width - 80),
+        );
+        c.text(
+            40,
+            y + 1330,
+            &capacity,
+            &f.small,
+            w::DIM,
+            w::BG,
+            1,
+            Some(cx.width - 80),
+        );
+        c.text(
+            40,
+            y + 1390,
             &self.message,
             &f.small,
             w::YELLOW,
@@ -1857,6 +2028,32 @@ impl SettingsPage {
         self.labels(cx);
         draw_buttons(&self.buttons, c, &f.mid);
     }
+}
+
+fn gauge_info(status: Option<&i14_config::charge_status::ChargeStatus>) -> (String, String) {
+    let Some(status) = status else {
+        return ("Accumeting onbekend".into(), String::new());
+    };
+    let mode = match status.raw.get("gauge_mode").and_then(|v| v.as_str()) {
+        Some("hw_car") => "HW-CAR",
+        Some(other) => other,
+        None => "Rustspanning",
+    };
+    let kind = if status.level.is_none() {
+        "onbekend"
+    } else if status.anchored {
+        "geankerd"
+    } else {
+        "schatting"
+    };
+    let capacity = match (
+        status.raw.get("q_rem_mah").and_then(|v| v.as_f64()),
+        status.raw.get("q_full_mah").and_then(|v| v.as_f64()),
+    ) {
+        (Some(rem), Some(full)) => format!("Lading: {rem:.0} / {full:.0} mAh"),
+        _ => String::new(),
+    };
+    (format!("Accumeter: {mode} ({kind})"), capacity)
 }
 
 fn next_in<T: PartialEq + Copy>(list: &[T], current: T) -> T {
@@ -1912,8 +2109,8 @@ impl PinPad {
     }
 
     fn touch(&mut self, ev: Gesture, cx: &mut Ctx) -> Option<String> {
-        match base_touch(&mut self.buttons, None, ev, 0.0) {
-            (Some(i), _) => self.press(PIN_LABELS[i], cx),
+        match buttons_first(&mut self.buttons, ev) {
+            (_, Some(i)) => self.press(PIN_LABELS[i], cx),
             _ => None,
         }
     }
@@ -2141,11 +2338,15 @@ impl PowerPage {
 
 pub enum Page {
     Home(Home),
-    Terminal(TerminalPage),
+    Terminal(Box<TerminalPage>),
     Wifi(WifiPage),
     Network(NetworkPage),
     Hidden(HiddenPage),
     Bluetooth(BluetoothPage),
+    System(SystemPage),
+    Docker(Box<DockerPage>),
+    Apps(AppsPage),
+    Files(FilesPage),
     Settings(SettingsPage),
     PinSet(PinSetPage),
     Lock(LockPage),
@@ -2156,11 +2357,19 @@ impl Page {
     fn new(spec: Spec, cx: &mut Ctx) -> Self {
         match spec {
             Spec::Home => Page::Home(Home::new()),
-            Spec::Terminal => Page::Terminal(TerminalPage::new(cx)),
+            Spec::Terminal => Page::Terminal(Box::new(TerminalPage::new(cx))),
             Spec::Wifi => Page::Wifi(WifiPage::new(cx)),
             Spec::Network { ssid, sec } => Page::Network(NetworkPage::new(ssid, sec, cx)),
             Spec::Hidden => Page::Hidden(HiddenPage::new(cx)),
             Spec::Bluetooth => Page::Bluetooth(BluetoothPage::new(cx)),
+            Spec::System => Page::System((cx.backends.system)(cx.width, cx.height)),
+            Spec::Docker => Page::Docker(Box::new((cx.backends.docker)(cx.width, cx.height))),
+            Spec::Apps => Page::Apps((cx.backends.apps)(cx.width, cx.height)),
+            Spec::Files => Page::Files(FilesPage::new(
+                cx.width,
+                cx.height,
+                cx.backends.files_dir.clone(),
+            )),
             Spec::Settings => Page::Settings(SettingsPage::new()),
             Spec::PinSet => Page::PinSet(PinSetPage::new(cx)),
             Spec::Lock { then, reason } => Page::Lock(LockPage::new(then, reason)),
@@ -2176,6 +2385,10 @@ impl Page {
             Page::Network(p) => &p.title,
             Page::Hidden(_) => "Verborgen netwerk",
             Page::Bluetooth(_) => "Bluetooth",
+            Page::System(_) => "Systeem",
+            Page::Docker(_) => "Docker",
+            Page::Apps(_) => "Apps",
+            Page::Files(_) => "Bestanden",
             Page::Settings(_) => "Instellingen",
             Page::PinSet(_) => "Pincode",
             Page::Lock(_) => "Vergrendeld",
@@ -2195,17 +2408,23 @@ impl Page {
 
     pub fn keyboard(&mut self) -> Option<&mut Keyboard> {
         match self {
-            Page::Terminal(p) => Some(&mut p.keyboard),
+            Page::Terminal(p) if p.kb_on => Some(&mut p.keyboard),
+            Page::Docker(p) => p.keyboard(),
+            Page::Apps(p) => p.keyboard(),
             Page::Network(p) => p.keyboard.as_mut(),
             Page::Hidden(p) => Some(&mut p.keyboard),
             _ => None,
         }
     }
 
-    pub fn buttons(&mut self) -> &mut Vec<Button> {
+    pub fn buttons(&mut self) -> &mut [Button] {
         match self {
             Page::Home(p) => &mut p.buttons,
-            Page::Terminal(p) => &mut p.no_buttons,
+            Page::Terminal(_)
+            | Page::System(_)
+            | Page::Apps(_)
+            | Page::Docker(_)
+            | Page::Files(_) => &mut [],
             Page::Wifi(p) => &mut p.buttons,
             Page::Network(p) => &mut p.buttons,
             Page::Hidden(p) => &mut p.buttons,
@@ -2225,15 +2444,11 @@ impl Page {
             Page::Bluetooth(p) => p.labels(cx),
             Page::Settings(p) => p.labels(cx),
             Page::Power(p) => p.labels(),
-            Page::Terminal(p) => {
-                p.toggle.label = if p.kb_on { "verberg" } else { "toetsen" }.into()
-            }
             _ => {}
         }
     }
 
     fn touch(&mut self, ev: Gesture, cx: &mut Ctx) {
-        let now = cx.env.monotonic();
         match self {
             Page::Terminal(p) => p.touch(ev, cx),
             Page::Wifi(p) => p.touch(ev, cx),
@@ -2241,17 +2456,25 @@ impl Page {
             Page::Hidden(p) => p.touch(ev, cx),
             Page::Bluetooth(p) => p.touch(ev, cx),
             Page::Home(p) => {
-                if let (Some(i), _) = base_touch(&mut p.buttons, None, ev, now) {
+                if let (_, Some(i)) = buttons_first(&mut p.buttons, ev) {
                     p.click(i, cx);
                 }
             }
-            Page::Settings(p) => {
-                if let (Some(i), _) = base_touch(&mut p.buttons, None, ev, now) {
-                    p.click(i, cx);
-                }
+            Page::Settings(p) => p.touch(ev, cx),
+            Page::System(p) => {
+                p.touch(ev);
+            }
+            Page::Files(p) => {
+                p.touch(ev);
+            }
+            Page::Apps(p) => {
+                p.touch_controls(ev);
+            }
+            Page::Docker(p) => {
+                p.touch_controls(ev);
             }
             Page::Power(p) => {
-                if let (Some(i), _) = base_touch(&mut p.buttons, None, ev, now) {
+                if let (_, Some(i)) = buttons_first(&mut p.buttons, ev) {
                     p.click(i, cx);
                 }
             }
@@ -2270,6 +2493,8 @@ impl Page {
 
     fn key(&mut self, k: Key, cx: &mut Ctx) {
         match self {
+            Page::Apps(p) => p.key(k),
+            Page::Docker(p) => p.key(k),
             Page::Terminal(p) => p.key(k, cx),
             Page::Network(p) => p.key(k, cx),
             Page::Hidden(p) => p.key(k, cx),
@@ -2289,6 +2514,9 @@ impl Page {
 
     fn tick(&mut self, cx: &mut Ctx) -> bool {
         match self {
+            Page::Apps(p) => p.tick(cx.env.monotonic()),
+            Page::Docker(p) => p.tick(cx.env.monotonic()),
+            Page::System(p) => p.tick(cx.env.monotonic()),
             Page::Terminal(p) => p.tick(cx),
             Page::Wifi(p) => p.tick(cx),
             Page::Network(p) => p.tick(cx),
@@ -2300,6 +2528,10 @@ impl Page {
 
     fn draw(&mut self, c: &mut Canvas, cx: &mut Ctx) {
         match self {
+            Page::Apps(p) => p.draw(c, &cx.fonts.mid, &cx.fonts.small),
+            Page::Docker(p) => p.draw(c, &cx.fonts.mid, &cx.fonts.small),
+            Page::System(p) => p.draw(c, &cx.fonts.mid, &cx.fonts.small),
+            Page::Files(p) => p.draw(c, &cx.fonts.mid, &cx.fonts.small, cx.fonts.term.current()),
             Page::Home(p) => p.draw(c, cx),
             Page::Terminal(p) => p.draw(c, cx),
             Page::Wifi(p) => p.draw(c, cx),
@@ -2314,11 +2546,9 @@ impl Page {
     }
 
     /// Screen off: drop what a held finger held (the release never comes).
-    fn cancel_input(&mut self) {
+    fn cancel_input(&mut self, width: i32, height: i32) {
         if let Some(kb) = self.keyboard() {
-            kb.active = None;
-            kb.repeat_at = None;
-            kb.repeated = false;
+            kb.cancel();
         }
         for b in self.buttons().iter_mut() {
             b.pressed = false;
@@ -2332,7 +2562,17 @@ impl Page {
                 p.list.start = None;
                 p.list.pressed = None;
             }
-            Page::Terminal(p) => p.drag = None,
+            Page::Terminal(p) => {
+                p.drag = None;
+                p.close_tab.pressed = false;
+                p.toolbar.cancel_input();
+                p.snippets.cancel_input();
+            }
+            Page::Settings(p) => p.drag = None,
+            Page::System(p) => p.resize(width, height),
+            Page::Files(p) => p.resize(width, height),
+            Page::Docker(p) => p.cancel_input(),
+            Page::Apps(p) => p.cancel_input(),
             _ => {}
         }
     }
@@ -2342,12 +2582,15 @@ pub struct App {
     pub stack: Vec<Page>,
     pub cx: Ctx,
     pub canvas: Canvas,
+    landscape: Option<Canvas>,
+    pointer_slot: Option<i32>,
     pub back_btn: Button,
     /// "Koppelen" / "Weigeren" of the pairing code dialog, shown over any page
     pub confirm_btns: Vec<Button>,
     /// the code currently shown and whether the screen was locked (redraw when it appears,
     /// changes, goes or the lock opens)
-    shown_confirm: Option<(String, String, bool)>,
+    presented_confirm: Option<(String, String)>,
+    shown_confirm: Option<(crate::bt::Confirm, bool)>,
 }
 
 /// The pairing code dialog: the code from the controller, accepted or refused only by the user.
@@ -2444,7 +2687,7 @@ impl App {
     pub fn new(
         canvas: Canvas,
         screen: Box<dyn Display>,
-        fonts: Fonts,
+        fonts: Fonts<impl Into<TermFonts>>,
         cfg: Config,
         wifi: Box<dyn WifiApi>,
         bt: Bluetooth,
@@ -2454,13 +2697,21 @@ impl App {
         let mut cx = Ctx {
             width: canvas.w,
             height: canvas.h,
-            fonts,
+            fonts: Fonts {
+                big: fonts.big,
+                mid: fonts.mid,
+                small: fonts.small,
+                term: fonts.term.into(),
+            },
             cfg,
             wifi,
             bt,
             screen,
             env,
-            session: None,
+            tabs: TabManager::default(),
+            rotation: Rotation::Portrait,
+            terminal_enabled: false,
+            backends: AppBackends::default(),
             dirty: true,
             last_activity,
             actions: Vec::new(),
@@ -2481,10 +2732,26 @@ impl App {
             canvas,
             back_btn,
             confirm_btns,
+            presented_confirm: None,
             shown_confirm: None,
+            landscape: None,
+            pointer_slot: None,
         };
         app.push(Spec::Home);
         app
+    }
+
+    pub fn with_backends(mut self, backends: AppBackends) -> Self {
+        self.cx.backends = backends;
+        self
+    }
+
+    fn portrait(&mut self) {
+        if self.cx.rotation == Rotation::Landscape90 {
+            if let Some(Page::Terminal(p)) = self.stack.last_mut() {
+                p.rotate(&mut self.cx);
+            }
+        }
     }
 
     pub fn page(&mut self) -> &mut Page {
@@ -2494,8 +2761,16 @@ impl App {
     }
 
     pub fn push(&mut self, spec: Spec) {
+        if spec == Spec::Terminal && !self.cx.terminal_enabled {
+            return;
+        }
+        self.portrait();
+        self.cancel_input();
         let page = Page::new(spec, &mut self.cx);
         self.stack.push(page);
+        if self.locked() {
+            self.presented_confirm = None;
+        }
         let top = self.stack.last_mut().unwrap();
         top.show(&mut self.cx);
         self.cx.dirty = true;
@@ -2503,6 +2778,8 @@ impl App {
     }
 
     pub fn pop(&mut self) {
+        self.portrait();
+        self.cancel_input();
         if self.stack.len() > 1 {
             self.stack.pop();
             let top = self.stack.last_mut().unwrap();
@@ -2556,10 +2833,43 @@ impl App {
         self.cx.bt.ui_locked = self.locked();
     }
 
+    fn sync_confirm(&mut self) -> bool {
+        let locked = self.locked();
+        self.cx.bt.ui_locked = locked;
+        let pending = self.cx.bt.pending.as_ref().map(|p| (p, locked));
+        let dialog = pending != self.shown_confirm.as_ref().map(|(p, locked)| (p, *locked));
+        if dialog {
+            self.presented_confirm = None;
+            self.cx.dirty = true;
+            if pending.is_some() {
+                self.portrait();
+            }
+            self.cancel_input();
+            self.shown_confirm = self.cx.bt.pending.clone().map(|p| (p, locked));
+        }
+        dialog
+    }
+
     pub fn render(&mut self) {
-        let c = &mut self.canvas;
+        self.sync_confirm();
+        if self.cx.bt.pending.is_some() {
+            self.portrait();
+        }
+        let landscape = self.cx.rotation == Rotation::Landscape90;
+        let c = if landscape {
+            self.landscape.get_or_insert_with(|| {
+                Canvas::new(self.canvas.h as u32, self.canvas.w as u32, None)
+            })
+        } else {
+            &mut self.canvas
+        };
         let cx = &mut self.cx;
         c.clear(w::BG);
+        // Settings can scroll under the fixed navigation bar.
+        let settings = matches!(self.stack.last(), Some(Page::Settings(_)));
+        if let Some(Page::Settings(p)) = self.stack.last_mut() {
+            p.draw(c, cx);
+        }
         c.fill(0, 0, cx.width, BAR_H, w::PANEL);
         let mut x = 20;
         let locked = matches!(self.stack.last(), Some(Page::Lock(p)) if p.then.is_none());
@@ -2600,22 +2910,76 @@ impl App {
             1,
             None,
         );
-        page.draw(c, cx);
+        if !settings {
+            page.draw(c, cx);
+        }
         draw_confirm(c, cx, &self.confirm_btns, locked);
-        cx.screen.show(c);
+        if landscape {
+            if let Some(logical) = &self.landscape {
+                logical.blit_rotated_90_cw(&mut self.canvas);
+            }
+        }
+        cx.screen.show(&self.canvas);
+        self.presented_confirm = cx
+            .bt
+            .pending
+            .as_ref()
+            .filter(|_| !locked)
+            .map(|p| (p.addr.clone(), p.code.clone()));
         cx.dirty = false;
         self.run_actions();
     }
 
     pub fn touch(&mut self, ev: Gesture) {
+        self.touch_slot(0, ev);
+    }
+
+    pub fn touch_slot(&mut self, slot: i32, ev: Gesture) {
+        self.sync_confirm();
+        let ev = self
+            .cx
+            .rotation
+            .map_gesture(ev, self.canvas.w, self.canvas.h);
         self.cx.last_activity = self.cx.env.monotonic();
         self.cx.bt.ui_locked = self.locked();
-        if self.cx.bt.pending.is_some() && !self.cx.bt.ui_locked {
+        let modal = self.cx.bt.pending.is_some() && !self.cx.bt.ui_locked;
+        if modal
+            && !self
+                .presented_confirm
+                .as_ref()
+                .zip(self.cx.bt.pending.as_ref())
+                .is_some_and(|((addr, code), p)| addr == &p.addr && code == &p.code)
+        {
+            return;
+        }
+        if !modal && (self.pointer_slot != Some(slot) || matches!(ev, Gesture::Down(..))) {
+            let now = instant(self.cx.last_activity);
+            if let Some(kb) = self.page().keyboard() {
+                let (handled, keys) = kb.touch_slot(slot, ev, now);
+                if handled {
+                    for key in keys {
+                        self.key(key);
+                    }
+                    self.cx.dirty = true;
+                    return;
+                }
+            }
+        }
+        // Non-keyboard widgets have a single pressed state. Match their releases
+        // to the contact that pressed them, including nonzero evdev slot numbers.
+        match ev {
+            Gesture::Down(..) if self.pointer_slot.is_none() => self.pointer_slot = Some(slot),
+            _ if self.pointer_slot != Some(slot) => return,
+            Gesture::Up(..) => self.pointer_slot = None,
+            _ => {}
+        }
+        if modal {
             // the pairing dialog is modal: only its two buttons count (locked: the PIN pad does)
             for (i, b) in self.confirm_btns.iter_mut().enumerate() {
                 let (handled, clicked) = b.touch(ev);
                 if clicked {
                     self.cx.bt.confirm(i == 0);
+                    self.presented_confirm = None;
                     break;
                 }
                 if handled {
@@ -2632,6 +2996,12 @@ impl App {
         if self.stack.len() > 1 && !self.locked() && near_bar {
             let (handled, clicked) = self.back_btn.touch(ev);
             if clicked {
+                if let Some(Page::Files(p)) = self.stack.last_mut() {
+                    if p.back_from_viewer() {
+                        self.cx.dirty = true;
+                        return;
+                    }
+                }
                 self.pop();
             }
             if handled {
@@ -2645,7 +3015,33 @@ impl App {
         self.run_actions();
     }
 
+    pub fn volume_button(&mut self, btn: VolumeButton, pressed: bool) {
+        if !pressed
+            || !self.cx.screen.is_on()
+            || matches!(self.stack.last(), Some(Page::Lock(_)))
+            || self.cx.bt.pending.is_some()
+        {
+            return;
+        }
+        self.cx.last_activity = self.cx.env.monotonic();
+        let (code, delta) = match btn {
+            VolumeButton::Up => (KEY_VOLUMEUP, 25),
+            VolumeButton::Down => (KEY_VOLUMEDOWN, -25),
+        };
+        if matches!(self.stack.last(), Some(Page::Terminal(_))) {
+            if let Some(action) = map_volume_key(code, pressed) {
+                self.key(action.key());
+            }
+        } else {
+            SettingsPage::brightness(delta, &mut self.cx);
+            self.cx.dirty = true;
+        }
+    }
+
     pub fn key(&mut self, k: Key) {
+        if self.cx.bt.pending.is_some() && !self.locked() {
+            return;
+        }
         self.cx.last_activity = self.cx.env.monotonic();
         let page = self.stack.last_mut().unwrap();
         page.key(k, &mut self.cx);
@@ -2654,24 +3050,10 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
+        let dialog = self.sync_confirm();
         let locked = self.locked();
-        self.cx.bt.ui_locked = locked;
-        let shown = self
-            .cx
-            .bt
-            .pending
-            .as_ref()
-            .map(|p| (p.addr.clone(), p.code.clone(), locked));
-        let dialog = shown != self.shown_confirm;
-        if dialog {
-            if shown.is_some() {
-                // a finger on the page under the dialog must not click later
-                self.cancel_input();
-            }
-            for b in &mut self.confirm_btns {
-                b.pressed = false;
-            }
-            self.shown_confirm = shown;
+        if self.cx.bt.pending.is_some() && !locked {
+            return dialog;
         }
         let page = self.stack.last_mut().unwrap();
         let r = page.tick(&mut self.cx);
@@ -2681,7 +3063,11 @@ impl App {
 
     pub fn cancel_input(&mut self) {
         for p in &mut self.stack {
-            p.cancel_input();
+            p.cancel_input(self.canvas.w, self.canvas.h);
+        }
+        self.pointer_slot = None;
+        for button in &mut self.confirm_btns {
+            button.pressed = false;
         }
         self.back_btn.pressed = false;
     }
@@ -2938,6 +3324,301 @@ pub(crate) mod tests {
         }
     }
 
+    fn tap_slot(app: &mut App, slot: i32, x: i32, y: i32) {
+        app.touch_slot(slot, Gesture::Down(x, y));
+        app.touch_slot(slot, Gesture::Up(x, y));
+    }
+
+    fn key_center(app: &mut App, out: &str) -> (i32, i32) {
+        let kb = app.page().keyboard().unwrap();
+        let r = kb.keys.iter().find(|k| k.out == out).unwrap().rect;
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    struct OfflineSystem;
+    impl crate::services::SystemApi for OfflineSystem {
+        fn list_services(&self) -> io::Result<Vec<crate::services::ServiceEntry>> {
+            Ok(Vec::new())
+        }
+        fn control_service(
+            &self,
+            _: &str,
+            _: crate::services::ServiceAction,
+        ) -> io::Result<String> {
+            unreachable!("navigation never controls a service")
+        }
+        fn dns_status(&self) -> crate::services::DnsStatus {
+            Default::default()
+        }
+        fn telemetry(&self) -> crate::services::SysTelemetry {
+            Default::default()
+        }
+        fn recent_logs(&self, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn home_tiles_open_pages_and_files_back_closes_the_viewer_first() {
+        let dir = std::env::temp_dir().join(format!("i14-ui-navigation-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("voorbeeld.txt"), "Inhoud").unwrap();
+        let config = dir.join("docker.json");
+        let mut h = harness();
+        h.app.cx.terminal_enabled = true;
+        h.app = h.app.with_backends(AppBackends {
+            system: Box::new(|w, h| SystemPage::new(w, h, Box::new(OfflineSystem))),
+            docker: Box::new(move |w, h| crate::docker::tests::offline_page(w, h, &config)),
+            apps: Box::new(crate::apps::tests::offline_page),
+            files_dir: dir.clone(),
+        });
+        assert_eq!(h.labels(), HOME_GRID.map(|(label, _)| label));
+        for label in ["Systeem", "Docker", "Apps", "Bestanden", "Terminal"] {
+            h.tap(label);
+            assert_eq!(h.app.page().title(), label);
+            h.app.tick();
+            h.app.render();
+            if label == "Bestanden" {
+                tap_slot(&mut h.app, 2, 160, 345);
+                assert!(matches!(h.app.page(),Page::Files(p) if p.in_viewer()));
+                tap_slot(&mut h.app, 2, 20, 20);
+                assert!(matches!(h.app.page(),Page::Files(p) if !p.in_viewer()));
+            }
+            tap_slot(&mut h.app, 3, 20, 20);
+            assert!(matches!(h.app.page(), Page::Home(_)));
+        }
+        h.app.cx.terminal_enabled = false;
+        h.tap("Terminal");
+        assert!(matches!(h.app.page(), Page::Home(_)));
+        std::fs::remove_file(dir.join("voorbeeld.txt")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn terminal_controls_resize_all_tabs_and_rotate_the_pixels_and_input() {
+        use std::io::Write;
+        let mut h = harness();
+        h.app.cx.terminal_enabled = true;
+        let dir = std::env::temp_dir().join(format!("i14-ui-zoom-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("ter-124b.psf.gz");
+        let mut gz = flate2::write::GzEncoder::new(
+            std::fs::File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        // One 8 by 16 glyph, in the same PSF2 format as the device fonts.
+        let mut psf: Vec<u8> = [0x864ab572u32, 0, 32, 0, 1, 16, 16, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        psf.resize(32 + 16, 0);
+        gz.write_all(&psf).unwrap();
+        gz.finish().unwrap();
+        h.app.cx.fonts.term =
+            TermFonts::load(Font::parse(&crate::font::tests::tiny()).unwrap(), &dir);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        h.tap("Terminal");
+        tap_slot(&mut h.app, 1, 135, 100); // new tab
+        assert_eq!(h.app.cx.tabs.active_index(), Some(1));
+        tap_slot(&mut h.app, 1, 45, 100); // next tab wraps around
+        assert_eq!(h.app.cx.tabs.active_index(), Some(0));
+        tap_slot(&mut h.app, 1, 225, 100); // font size
+        assert_eq!(h.app.cx.fonts.term.label(), "L");
+        tap_slot(&mut h.app, 1, 315, 100); // rotate
+        assert_eq!((h.app.cx.width, h.app.cx.height), (1600, 720));
+        let physical = |x, y| (719 - y, x);
+        let (lx, ly) = key_center(&mut h.app, "p");
+        let (px, py) = physical(lx, ly);
+        h.app.touch_slot(3, Gesture::Down(px, py));
+        assert_eq!(h.app.page().keyboard().unwrap().active.unwrap().out, "p");
+        h.app.touch_slot(3, Gesture::Up(px, py));
+        assert!(h.app.page().keyboard().unwrap().active.is_none());
+        let (x, y) = physical(1300, 110); // snippets
+        tap_slot(&mut h.app, 4, x, y);
+        assert!(matches!(h.app.page(),Page::Terminal(p) if p.snippets_on));
+        h.app
+            .cx
+            .tabs
+            .active_mut()
+            .unwrap()
+            .session
+            .vt
+            .feed_str("testregel");
+        let (x, y) = physical(900, 110); // copy last line
+        tap_slot(&mut h.app, 4, x, y);
+        assert!(
+            matches!(h.app.page(),Page::Terminal(p) if p.clipboard.paste_bytes() == b"testregel")
+        );
+        let rows = h.app.cx.tabs.active().unwrap().session.vt.rows;
+        let (x, y) = physical(1500, 110); // hide keyboard
+        tap_slot(&mut h.app, 4, x, y);
+        let expected = (199, 31);
+        for i in 0..2 {
+            assert!(h.app.cx.tabs.switch(i));
+            let vt = &h.app.cx.tabs.active().unwrap().session.vt;
+            assert!(vt.rows > rows);
+            assert_eq!((vt.cols, vt.rows), expected);
+        }
+        h.app.render();
+        // A black terminal pixel maps clockwise to the physical framebuffer.
+        assert_eq!(h.app.canvas.pixel(719 - 250, 750), BLACK);
+        assert_eq!(h.app.canvas.pixel(719 - 25, 750), w::PANEL);
+        let (x, y) = physical(20, 20);
+        tap_slot(&mut h.app, 4, x, y);
+        assert!(matches!(h.app.page(), Page::Home(_)));
+        assert_eq!((h.app.cx.width, h.app.cx.height), (720, 1600));
+        assert_eq!(h.app.cx.rotation, Rotation::Portrait);
+        h.tap("Terminal");
+        assert_eq!(h.app.cx.tabs.count(), 2);
+        tap_slot(&mut h.app, 0, 315, 100);
+        h.app.push(Spec::Lock {
+            then: None,
+            reason: "pincode",
+        });
+        assert_eq!(h.app.cx.rotation, Rotation::Portrait);
+        h.app.pop();
+        tap_slot(&mut h.app, 0, 315, 100);
+        h.app.cx.bt.ready_for_tests();
+        h.app.cx.bt.set_visible(true);
+        user_confirm(&mut h, 123456);
+        assert!(h.app.tick());
+        assert_eq!(h.app.cx.rotation, Rotation::Portrait);
+    }
+
+    #[test]
+    fn hidden_password_rollover_cancellation_and_cursor_placement() {
+        let mut h = harness();
+        h.app.push(Spec::Hidden);
+        tap_slot(&mut h.app, 2, 100, 330);
+        let (ax, ay) = key_center(&mut h.app, "a");
+        let (sx, sy) = key_center(&mut h.app, "s");
+        h.app.touch_slot(3, Gesture::Down(ax, ay));
+        h.app.touch_slot(4, Gesture::Down(sx, sy));
+        assert!(matches!(h.app.page(),Page::Hidden(p) if p.pw.value == "a"));
+        h.app.touch_slot(3, Gesture::Up(ax, ay));
+        h.app.touch_slot(4, Gesture::Up(sx, sy));
+        h.tap("toon");
+        assert!(matches!(h.app.page(),Page::Hidden(p) if p.pw.show && p.pw.value == "as"));
+        h.tap("verberg");
+        tap_slot(&mut h.app, 2, 41, 330);
+        h.app.key(Key::plain(KeyName::Char('b')));
+        h.app.touch_slot(4, Gesture::Down(ax, ay));
+        h.app.cancel_input();
+        h.app.touch_slot(4, Gesture::Up(ax, ay));
+        assert!(matches!(h.app.page(),Page::Hidden(p) if !p.pw.show && p.pw.value == "bas"));
+    }
+
+    #[test]
+    fn network_field_tap_inserts_at_the_cursor() {
+        let mut h = harness();
+        h.app.push(Spec::Network {
+            ssid: b"thuis".to_vec(),
+            sec: Some("psk".into()),
+        });
+        for ch in ['a', 'c'] {
+            h.app.key(Key::plain(KeyName::Char(ch)));
+        }
+        // Tap one character past the field's sixteen-pixel inset.
+        tap_slot(&mut h.app, 1, 40 + 16 + 8, 310);
+        h.app.key(Key::plain(KeyName::Char('b')));
+        assert!(
+            matches!(h.app.page(),Page::Network(p) if p.field.as_ref().unwrap().value == "abc")
+        );
+    }
+
+    #[test]
+    fn settings_reports_gauge_source_trust_and_capacity() {
+        use i14_config::charge_status;
+        let mut source = serde_json::json!({
+            "schema":1, "backend":"bcct", "boot_id":"test", "updated_monotonic":15.0,
+            "level":70,"zcv_mv":3950,"paused":false,"valid":true,"enabled":true,"limit":80,
+            "error":null,"gauge_mode":"hw_car","anchored":true,"q_rem_mah":2500,"q_full_mah":3650,
+        });
+        let info = |source: &serde_json::Value| {
+            gauge_info(charge_status::parse(&source.to_string(), 20.0, "test", None).as_ref())
+        };
+        assert_eq!(
+            info(&source),
+            (
+                "Accumeter: HW-CAR (geankerd)".into(),
+                "Lading: 2500 / 3650 mAh".into()
+            )
+        );
+        source["anchored"] = false.into();
+        assert_eq!(info(&source).0, "Accumeter: HW-CAR (schatting)");
+        assert_eq!(gauge_info(None).0, "Accumeting onbekend");
+    }
+
+    #[test]
+    fn volume_keys_persist_brightness_or_send_terminal_history() {
+        let mut h = harness();
+        h.app.cx.terminal_enabled = true;
+        let dir = std::env::temp_dir().join(format!("i14-ui-volume-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("ui.json");
+        h.app.cx.cfg = Config::load(&path);
+        let initial = h.app.cx.cfg.data.brightness;
+        h.app.volume_button(VolumeButton::Up, true);
+        h.app.volume_button(VolumeButton::Up, false);
+        assert_eq!(Config::load(&path).data.brightness, initial + 25);
+        h.app.volume_button(VolumeButton::Down, true);
+        assert_eq!(Config::load(&path).data.brightness, initial);
+        h.tap("Terminal");
+        h.app.cx.tabs.active_mut().unwrap().back = 3;
+        h.app.volume_button(VolumeButton::Up, false);
+        assert_eq!(h.app.cx.tabs.active().unwrap().back, 3);
+        h.app.volume_button(VolumeButton::Up, true);
+        assert_eq!(h.app.cx.tabs.active().unwrap().back, 0);
+        h.app.push(Spec::Lock {
+            then: None,
+            reason: "pincode",
+        });
+        h.app.volume_button(VolumeButton::Down, true);
+        assert_eq!(Config::load(&path).data.brightness, initial);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_swipe_cancels_button_and_respects_scroll_bounds() {
+        let mut h = harness();
+        h.tap("Instellingen");
+        h.app.touch(Gesture::Down(100, 600)); // PIN setup button
+        h.app.touch(Gesture::Move(300, 600));
+        h.app.touch(Gesture::Up(100, 600));
+        assert!(matches!(h.app.page(), Page::Settings(_)));
+        h.app.touch(Gesture::Down(100, 600));
+        h.app.touch(Gesture::Up(300, 600));
+        assert!(matches!(h.app.page(), Page::Settings(_)));
+        h.app.touch(Gesture::Down(100, 600));
+        h.app.touch(Gesture::Move(100, 200));
+        h.app.touch(Gesture::Up(100, 200));
+        assert!(matches!(h.app.page(),Page::Settings(p) if p.scroll == 230));
+        h.app.render();
+        h.tap("Pincode instellen"); // button now at its scrolled position
+        assert!(matches!(h.app.page(), Page::PinSet(_)));
+        h.app.pop();
+        h.app.touch(Gesture::Down(360, 300));
+        h.app.touch(Gesture::Move(360, 900));
+        h.app.touch(Gesture::Up(360, 900));
+        assert!(matches!(h.app.page(),Page::Settings(p) if p.scroll == 0));
+    }
+
+    #[test]
+    fn scrolled_settings_button_cannot_activate_under_the_bar() {
+        let mut h = harness();
+        h.app.cx.height = 720;
+        h.tap("Instellingen");
+        h.app.touch(Gesture::Down(100, 600));
+        h.app.touch(Gesture::Move(100, 110));
+        h.app.touch(Gesture::Up(100, 110));
+        h.app.touch(Gesture::Down(100, BAR_H + 1));
+        assert!(matches!(h.app.page(), Page::Settings(p) if p.buttons[3].pressed));
+        h.app.touch(Gesture::Up(100, BAR_H - 1));
+        assert!(matches!(h.app.page(), Page::Settings(p) if !p.buttons[3].pressed));
+    }
+
     fn user_confirm(h: &mut H, value: u32) {
         let mut p = MAC_RAW.to_vec();
         p.extend_from_slice(&value.to_le_bytes());
@@ -2980,6 +3661,15 @@ pub(crate) mod tests {
         user_confirm(&mut h, 123456);
         assert!(h.app.cx.bt.wake);
         assert!(h.app.tick(), "the dialog needs a redraw");
+        h.tap("Koppelen");
+        assert!(h.app.cx.bt.pending.is_some());
+        assert!(h.sent().is_empty());
+        let (x, y, _, _) = ACCEPT_RECT;
+        h.app.touch(Gesture::Down(x + 5, y + 5));
+        h.app.render();
+        h.app.touch(Gesture::Up(x + 5, y + 5));
+        assert!(h.app.cx.bt.pending.is_some());
+        assert!(h.sent().is_empty());
         h.app.render();
         // the page under the dialog does not react, not even the back button
         h.app.touch(Gesture::Down(5, 5));
@@ -3034,6 +3724,7 @@ pub(crate) mod tests {
         h.app.cx.bt.set_visible(true);
         user_confirm(&mut h, 1);
         h.sent();
+        h.app.render();
         h.tap("Weigeren");
         assert_eq!(h.sent(), cmd(crate::bt::USER_CONFIRM_NEG_REPLY, &MAC_RAW));
         assert_eq!(h.app.cx.bt.message, "koppelen geweigerd");

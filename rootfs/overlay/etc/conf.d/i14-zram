@@ -1,0 +1,4 @@
+# Compressed in-RAM swap (/dev/zram0), avoiding eMMC flash wear.
+I14_ZRAM_SIZE_MB="512"
+I14_ZRAM_PRIORITY="100"
+I14_ZRAM_STREAMS="4"

@@ -106,137 +106,247 @@ pub enum Gesture {
     Up(i32, i32),
 }
 
-/// Protocol B (slots) to single-finger gestures, one per SYN_REPORT.
-///
-/// Follows the first finger that touches; other fingers are ignored until all
-/// have lifted. Also handles single-touch devices (ABS_X/ABS_Y + BTN_TOUCH).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotGesture {
+    pub slot: i32,
+    pub gesture: Gesture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeButton {
+    Up,
+    Down,
+}
+
+/// Keypad press/release edges. Linux auto-repeat (2) is not another press.
+pub fn volume_button(kind: u16, code: u16, value: i32) -> Option<(VolumeButton, bool)> {
+    if kind != EV_KEY || !matches!(value, 0 | 1) {
+        return None;
+    }
+    let button = match code {
+        KEY_VOLUMEUP => VolumeButton::Up,
+        KEY_VOLUMEDOWN => VolumeButton::Down,
+        _ => return None,
+    };
+    Some((button, value == 1))
+}
+
+/// Decode Protocol B slots or single-touch ABS_X/ABS_Y + BTN_TOUCH devices.
+/// `feed` follows one finger until all contacts lift. `feed_multi` reports
+/// each slot independently at SYN_REPORT.
 #[derive(Default)]
 pub struct Touch {
+    // evdev starts on slot zero. After a drop, -1 requires an explicit selection.
     slot: i32,
-    /// slot -> (tracking id, x, y) for fingers touching now.
-    slots: BTreeMap<i32, (i32, i32, i32)>,
-    /// slot -> last (x, y): the kernel only sends values that changed, even
-    /// across a lift, so a slot's position outlives its contact.
-    last: HashMap<i32, [i32; 2]>,
-    active: Option<i32>,
-    down: bool,
-    pos: (i32, i32),
-    dropped: bool,
-    /// The followed finger lifted while others still touch.
+    slots: BTreeMap<i32, i32>,
+    // Protocol B retains unchanged axes across contact lifetimes.
+    last: HashMap<i32, [Option<i32>; 2]>,
+    reported: BTreeMap<i32, (i32, i32, i32)>,
+    // Last position of a reported contact before its ID changed in this frame.
+    replaced: BTreeMap<i32, (i32, i32)>,
+    starts: Vec<i32>,
+    mt_device: bool,
+    active: Option<(i32, i32)>,
+    pos: Option<(i32, i32)>,
     wait: bool,
-    single_x: i32,
-    single_y: i32,
-    single_touch: Option<bool>,
+    dropped: bool,
+    single_x: Option<i32>,
+    single_y: Option<i32>,
+    single_touch: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchCancelled;
 
 impl Touch {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Forgets any contact (screen off: the chip sleeps and may never report a
-    /// lift). Keeps the slot, the last positions and `dropped`.
     pub fn cancel(&mut self) {
         self.slots.clear();
+        self.starts.clear();
+        self.reported.clear();
+        self.replaced.clear();
+        self.single_touch = false;
         self.active = None;
-        self.down = false;
+        self.pos = None;
         self.wait = false;
     }
 
-    /// One raw event; returns a gesture after a SYN_REPORT.
-    pub fn feed(&mut self, kind: u16, code: u16, value: i32) -> Option<Gesture> {
-        if kind == EV_SYN && code == SYN_DROPPED {
-            self.dropped = true;
-            return None;
+    fn position(&self, slot: i32) -> Option<(i32, i32)> {
+        let [x, y] = *self.last.get(&slot)?;
+        Some((x?, y?))
+    }
+
+    fn single_report(&mut self) -> Vec<Gesture> {
+        let next = self
+            .single_touch
+            .then_some(self.single_x.zip(self.single_y))
+            .flatten();
+        let prev = std::mem::replace(&mut self.pos, next);
+        match (prev, next) {
+            (None, Some((x, y))) => vec![Gesture::Down(x, y)],
+            (Some(_), Some((x, y))) => vec![Gesture::Move(x, y)],
+            (Some((x, y)), None) => vec![Gesture::Up(x, y)],
+            _ => Vec::new(),
         }
-        if self.dropped {
-            if kind == EV_SYN && code == SYN_REPORT {
-                // State is unknown: end any gesture. `last` stays (maybe stale,
-                // but never the y=0 back button).
-                self.dropped = false;
-                self.slots.clear();
-                self.active = None;
-                if self.down {
-                    self.down = false;
-                    return Some(Gesture::Up(self.pos.0, self.pos.1));
+    }
+
+    /// Follow one contact. An ID replacement can release and press in one frame.
+    pub fn feed(
+        &mut self,
+        kind: u16,
+        code: u16,
+        value: i32,
+    ) -> Result<Vec<Gesture>, TouchCancelled> {
+        if !self.frame(kind, code, value)? {
+            return Ok(Vec::new());
+        }
+        if !self.mt_device {
+            return Ok(self.single_report());
+        }
+        self.starts.clear();
+        let mut out = Vec::new();
+        let mut candidate = self.slots.first_key_value();
+        if let Some((slot, id)) = self.active {
+            if self.slots.get(&slot) == Some(&id) {
+                if let Some((x, y)) = self.position(slot) {
+                    self.pos = Some((x, y));
+                    out.push(Gesture::Move(x, y));
+                }
+                return Ok(out);
+            }
+            if let Some((x, y)) = self.pos.take() {
+                out.push(Gesture::Up(x, y));
+            }
+            self.active = None;
+            candidate = self.slots.get_key_value(&slot);
+            self.wait = !self.slots.is_empty() && candidate.is_none();
+        }
+        if self.slots.is_empty() {
+            self.wait = false;
+        }
+        if !self.wait {
+            if let Some((&slot, &id)) = candidate {
+                if let Some((x, y)) = self.position(slot) {
+                    self.active = Some((slot, id));
+                    self.pos = Some((x, y));
+                    out.push(Gesture::Down(x, y));
                 }
             }
-            return None;
+        }
+        Ok(out)
+    }
+
+    pub fn feed_multi(
+        &mut self,
+        kind: u16,
+        code: u16,
+        value: i32,
+    ) -> Result<Vec<SlotGesture>, TouchCancelled> {
+        if !self.frame(kind, code, value)? {
+            return Ok(Vec::new());
+        }
+        if !self.mt_device {
+            return Ok(self
+                .single_report()
+                .into_iter()
+                .map(|gesture| SlotGesture { slot: 0, gesture })
+                .collect());
+        }
+        let mut out = Vec::new();
+        self.reported.retain(|&slot, (id, x, y)| {
+            let ended = self.slots.get(&slot) != Some(id) || self.replaced.contains_key(&slot);
+            let [nx, ny] = self.last[&slot];
+            let last = (nx.unwrap_or(*x), ny.unwrap_or(*y));
+            // On a lift, final axes may come on either side of tracking ID -1.
+            // On replacement, axes of the new contact belong only to its Down.
+            let (nx, ny) = self.replaced.get(&slot).copied().unwrap_or(last);
+            if (*x, *y) != (nx, ny) {
+                out.push(SlotGesture {
+                    slot,
+                    gesture: Gesture::Move(nx, ny),
+                });
+                (*x, *y) = (nx, ny);
+            }
+            if ended {
+                out.push(SlotGesture {
+                    slot,
+                    gesture: Gesture::Up(nx, ny),
+                });
+            }
+            !ended
+        });
+        self.replaced.clear();
+        self.starts.retain(|slot| {
+            if let [Some(x), Some(y)] = self.last.get(slot).copied().unwrap_or_default() {
+                self.reported.insert(*slot, (self.slots[slot], x, y));
+                out.push(SlotGesture {
+                    slot: *slot,
+                    gesture: Gesture::Down(x, y),
+                });
+                false
+            } else {
+                true
+            }
+        });
+        Ok(out)
+    }
+
+    fn frame(&mut self, kind: u16, code: u16, value: i32) -> Result<bool, TouchCancelled> {
+        if (kind, code) == (EV_SYN, SYN_DROPPED) {
+            self.cancel();
+            self.last.clear();
+            self.slot = -1;
+            self.single_x = None;
+            self.single_y = None;
+            self.dropped = true;
+            return Err(TouchCancelled);
+        }
+        if self.dropped {
+            if (kind, code) == (EV_SYN, SYN_REPORT) {
+                self.dropped = false;
+            }
+            return Ok(false);
         }
         match (kind, code) {
             (EV_ABS, ABS_MT_SLOT) => self.slot = value,
             (EV_ABS, ABS_MT_TRACKING_ID) => {
-                if value < 0 {
-                    self.slots.remove(&self.slot);
-                } else {
-                    let [x, y] = self.last.get(&self.slot).copied().unwrap_or([0, 0]);
-                    self.slots.insert(self.slot, (value, x, y));
-                }
-            }
-            (EV_ABS, ABS_MT_POSITION_X | ABS_MT_POSITION_Y) => {
-                let i = usize::from(code == ABS_MT_POSITION_Y);
-                self.last.entry(self.slot).or_insert([0, 0])[i] = value;
-                if let Some(s) = self.slots.get_mut(&self.slot) {
-                    if i == 0 {
-                        s.1 = value
+                self.mt_device = true;
+                if self.slot >= 0 {
+                    let slot = self.slot;
+                    if self.slots.get(&slot) == Some(&value) {
+                        return Ok(false);
+                    }
+                    if value >= 0 && self.reported.contains_key(&slot) {
+                        if let Some(pos) = self.position(slot) {
+                            self.replaced.entry(slot).or_insert(pos);
+                        }
+                    }
+                    self.starts.retain(|s| *s != slot);
+                    if value < 0 {
+                        self.slots.remove(&slot);
                     } else {
-                        s.2 = value
+                        self.slots.insert(slot, value);
+                        self.starts.push(slot);
                     }
                 }
             }
-            (EV_ABS, ABS_X) => self.single_x = value,
-            (EV_ABS, ABS_Y) => self.single_y = value,
-            (EV_KEY, BTN_TOUCH) => self.single_touch = Some(value != 0),
-            (EV_SYN, SYN_REPORT) => return self.report(),
-            _ => {}
-        }
-        None
-    }
-
-    fn report(&mut self) -> Option<Gesture> {
-        if self.slots.is_empty() {
-            self.wait = false;
-        }
-        if !self.slots.is_empty() || self.active.is_some() {
-            if !self.active.is_some_and(|a| self.slots.contains_key(&a)) {
-                // A new gesture only starts once every finger has lifted.
-                self.active = match self.slots.keys().next() {
-                    Some(&first) if !self.down && !self.wait => Some(first),
-                    _ => None,
-                };
-                if self.active.is_none() && self.down {
-                    self.wait = !self.slots.is_empty();
+            (EV_ABS, ABS_MT_POSITION_X | ABS_MT_POSITION_Y) => {
+                if self.slot >= 0 {
+                    let slot = self.slot;
+                    self.last.entry(slot).or_default()[usize::from(code == ABS_MT_POSITION_Y)] =
+                        Some(value);
                 }
             }
-            if let Some(a) = self.active {
-                let (_, x, y) = self.slots[&a];
-                let was = self.down;
-                self.down = true;
-                self.pos = (x, y);
-                return Some(if was {
-                    Gesture::Move(x, y)
-                } else {
-                    Gesture::Down(x, y)
-                });
-            }
-        } else if let Some(touching) = self.single_touch {
-            if touching {
-                let was = self.down;
-                self.down = true;
-                self.pos = (self.single_x, self.single_y);
-                let (x, y) = self.pos;
-                return Some(if was {
-                    Gesture::Move(x, y)
-                } else {
-                    Gesture::Down(x, y)
-                });
-            }
+            (EV_ABS, ABS_X) => self.single_x = Some(value),
+            (EV_ABS, ABS_Y) => self.single_y = Some(value),
+            (EV_KEY, BTN_TOUCH) => self.single_touch = value != 0,
+            (EV_SYN, SYN_REPORT) => return Ok(true),
+            _ => {}
         }
-        if self.down {
-            self.down = false;
-            return Some(Gesture::Up(self.pos.0, self.pos.1));
-        }
-        None
+        Ok(false)
     }
 }
 
@@ -349,6 +459,7 @@ const CAPS: u16 = 58;
 /// A hardware keyboard's events to keys.
 #[derive(Default)]
 pub struct Keyboard {
+    dropped: bool,
     held: BTreeSet<u16>,
     caps: bool,
 }
@@ -359,6 +470,16 @@ impl Keyboard {
     }
 
     pub fn feed(&mut self, kind: u16, code: u16, value: i32) -> Option<Key> {
+        if (kind, code) == (EV_SYN, SYN_DROPPED) {
+            self.dropped = true;
+        }
+        if self.dropped {
+            if (kind, code) == (EV_SYN, SYN_REPORT) {
+                self.held.clear();
+                self.dropped = false;
+            }
+            return None;
+        }
         if kind != EV_KEY {
             return None;
         }
@@ -430,7 +551,7 @@ mod tests {
         frames
             .iter()
             .flatten()
-            .filter_map(|&(k, c, v)| t.feed(k, c, v))
+            .flat_map(|&(k, c, v)| t.feed(k, c, v).unwrap())
             .collect()
     }
 
@@ -511,25 +632,27 @@ mod tests {
     #[test]
     fn dropped_events_end_the_gesture() {
         let mut t = Touch::new();
-        let got = gestures(
+        assert_eq!(
+            gestures(&mut t, &[mt(Some(0), Some(1), Some(10), Some(10))]),
+            [Down(10, 10)]
+        );
+        assert_eq!(t.feed(EV_SYN, SYN_DROPPED, 0), Err(TouchCancelled));
+        assert!(gestures(
             &mut t,
             &[
-                mt(Some(0), Some(1), Some(10), Some(10)),
-                vec![(EV_SYN, 3, 0), (EV_ABS, 0x35, 99)],
-                vec![(EV_SYN, 0, 0)],
-            ],
-        );
-        assert_eq!(got, [Down(10, 10), Up(10, 10)]);
-        assert_eq!(
-            gestures(&mut t, &[mt(Some(0), Some(4), Some(20), N)]),
-            [Down(20, 10)]
-        );
+                mt(Some(1), Some(4), Some(20), Some(10)),
+                mt(N, Some(4), Some(90), Some(80)),
+                mt(Some(0), Some(5), Some(20), N)
+            ]
+        )
+        .is_empty());
+        assert_eq!(gestures(&mut t, &[mt(N, N, N, Some(30))]), [Down(20, 30)]);
     }
 
     #[test]
     fn cancel_keeps_skipping_a_damaged_frame() {
         let mut t = Touch::new();
-        t.feed(EV_SYN, 3, 0);
+        assert_eq!(t.feed(EV_SYN, 3, 0), Err(TouchCancelled));
         t.cancel();
         assert_eq!(
             gestures(
@@ -561,6 +684,113 @@ mod tests {
     }
 
     #[test]
+    fn replacement_is_a_new_press_in_single_contact_mode() {
+        assert_eq!(
+            gestures(
+                &mut Touch::new(),
+                &[
+                    mt(Some(0), Some(5), Some(10), Some(20)),
+                    mt(N, Some(6), Some(30), N)
+                ]
+            ),
+            [Down(10, 20), Up(10, 20), Down(30, 20)]
+        );
+    }
+
+    #[test]
+    fn final_position_precedes_lift() {
+        for lift_first in [false, true] {
+            let mut t = Touch::new();
+            let mut raw = mt(Some(0), Some(5), Some(10), Some(20));
+            let lift = (EV_ABS, ABS_MT_TRACKING_ID, -1);
+            if lift_first {
+                raw.push(lift);
+            }
+            raw.extend([
+                (EV_ABS, ABS_MT_POSITION_X, 50),
+                (EV_ABS, ABS_MT_POSITION_Y, 60),
+            ]);
+            if !lift_first {
+                raw.push(lift);
+            }
+            raw.push((EV_SYN, SYN_REPORT, 0));
+            let got: Vec<_> = raw
+                .into_iter()
+                .flat_map(|(k, c, v)| t.feed_multi(k, c, v).unwrap())
+                .map(|s| s.gesture)
+                .collect();
+            assert_eq!(got, [Down(10, 20), Move(50, 60), Up(50, 60)]);
+        }
+    }
+
+    #[test]
+    fn short_lived_replacement_cannot_move_the_previous_release() {
+        let mut t = Touch::new();
+        let mut raw = mt(Some(0), Some(5), Some(10), Some(20));
+        raw.extend([
+            (EV_ABS, ABS_MT_TRACKING_ID, 6),
+            (EV_ABS, ABS_MT_POSITION_X, 90),
+            (EV_ABS, ABS_MT_TRACKING_ID, -1),
+            (EV_SYN, SYN_REPORT, 0),
+        ]);
+        let got: Vec<_> = raw
+            .into_iter()
+            .flat_map(|(k, c, v)| t.feed_multi(k, c, v).unwrap())
+            .map(|s| s.gesture)
+            .collect();
+        assert_eq!(got, [Down(10, 20), Up(10, 20)]);
+    }
+
+    #[test]
+    fn single_touch_drop_needs_both_axes_again() {
+        let mut touch = Touch::new();
+        let mut frame = |raw: &[Raw]| -> Result<Vec<SlotGesture>, TouchCancelled> {
+            let mut out = Vec::new();
+            for &(k, c, v) in raw {
+                out.extend(touch.feed_multi(k, c, v)?);
+            }
+            Ok(out)
+        };
+        assert_eq!(
+            frame(&[
+                (EV_KEY, BTN_TOUCH, 1),
+                (EV_ABS, ABS_X, 10),
+                (EV_ABS, ABS_Y, 20),
+                (EV_SYN, SYN_REPORT, 0)
+            ])
+            .unwrap()[0]
+                .gesture,
+            Down(10, 20)
+        );
+        assert_eq!(frame(&[(EV_SYN, SYN_DROPPED, 0)]), Err(TouchCancelled));
+        assert!(frame(&[
+            (EV_ABS, ABS_Y, 50),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_KEY, BTN_TOUCH, 1),
+            (EV_ABS, ABS_X, 30),
+            (EV_SYN, SYN_REPORT, 0)
+        ])
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            frame(&[(EV_ABS, ABS_Y, 42), (EV_SYN, SYN_REPORT, 0)]).unwrap()[0].gesture,
+            Down(30, 42)
+        );
+    }
+
+    #[test]
+    fn keyboard_drop_clears_held_modifiers_and_skips_damaged_frame() {
+        let mut k = Keyboard::new();
+        for code in [SHIFT[0], CTRL[0], ALT[0]] {
+            k.feed(EV_KEY, code, 1);
+        }
+        k.feed(EV_SYN, SYN_DROPPED, 0);
+        assert_eq!(k.feed(EV_KEY, 30, 1), None);
+        k.feed(EV_SYN, SYN_REPORT, 0);
+        assert_eq!(k.feed(EV_KEY, 30, 1), Some(Key::plain(KeyName::Char('a'))));
+    }
+
+    #[test]
     fn single_touch_device() {
         let mut t = Touch::new();
         let got = gestures(
@@ -576,6 +806,81 @@ mod tests {
             ],
         );
         assert_eq!(got, [Down(5, 6), Up(5, 6)]);
+    }
+
+    #[test]
+    fn multi_reports_independent_contacts_in_press_order() {
+        let mut t = Touch::new();
+        let mut frame = |raw: Vec<Raw>| {
+            raw.into_iter()
+                .flat_map(|(k, c, v)| t.feed_multi(k, c, v).unwrap())
+                .map(|g| (g.slot, g.gesture))
+                .collect::<Vec<_>>()
+        };
+        let mut both = mt(Some(2), Some(91), Some(40), Some(60));
+        both.pop();
+        both.extend(mt(Some(0), Some(92), Some(7), Some(8)));
+        assert_eq!(frame(both), [(2, Down(40, 60)), (0, Down(7, 8))]);
+        assert_eq!(frame(mt(Some(2), N, Some(45), N)), [(2, Move(45, 60))]);
+        assert!(frame(mt(N, N, N, N)).is_empty());
+        assert_eq!(frame(mt(Some(0), Some(-1), N, N)), [(0, Up(7, 8))]);
+        assert_eq!(frame(mt(N, Some(93), N, Some(9))), [(0, Down(7, 9))]);
+        assert_eq!(
+            frame(mt(N, Some(94), Some(11), N)),
+            [(0, Up(7, 9)), (0, Down(11, 9))]
+        );
+        assert_eq!(t.feed_multi(EV_SYN, SYN_DROPPED, 0), Err(TouchCancelled));
+        for (k, c, v) in mt(Some(0), Some(95), Some(5), Some(5))
+            .into_iter()
+            .chain(mt(Some(2), Some(95), N, N))
+        {
+            assert!(t.feed_multi(k, c, v).unwrap().is_empty());
+        }
+        t.cancel();
+        assert!(t.feed_multi(EV_SYN, SYN_REPORT, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_supports_single_touch_and_ignores_mt_device_compat_events() {
+        let mut t = Touch::new();
+        let mut frame = |raw: Vec<Raw>| {
+            raw.into_iter()
+                .flat_map(|(k, c, v)| t.feed_multi(k, c, v).unwrap())
+                .map(|g| (g.slot, g.gesture))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            frame(vec![
+                (EV_KEY, BTN_TOUCH, 1),
+                (EV_ABS, ABS_X, 10),
+                (EV_ABS, ABS_Y, 20),
+                (EV_SYN, SYN_REPORT, 0)
+            ]),
+            [(0, Down(10, 20))]
+        );
+        assert_eq!(
+            frame(vec![(EV_KEY, BTN_TOUCH, 0), (EV_SYN, SYN_REPORT, 0)]),
+            [(0, Up(10, 20))]
+        );
+        let mut raw = vec![(EV_KEY, BTN_TOUCH, 1)];
+        raw.extend(mt(Some(7), Some(44), Some(15), Some(20)));
+        assert_eq!(frame(raw), [(7, Down(15, 20))]);
+        assert_eq!(frame(mt(N, Some(-1), N, N)), [(7, Up(15, 20))]);
+        assert!(frame(mt(N, N, N, N)).is_empty());
+    }
+
+    #[test]
+    fn volume_buttons_only_report_edges() {
+        for (code, button) in [
+            (KEY_VOLUMEUP, VolumeButton::Up),
+            (KEY_VOLUMEDOWN, VolumeButton::Down),
+        ] {
+            assert_eq!(volume_button(EV_KEY, code, 1), Some((button, true)));
+            assert_eq!(volume_button(EV_KEY, code, 0), Some((button, false)));
+            assert_eq!(volume_button(EV_KEY, code, 2), None);
+            assert_eq!(volume_button(EV_ABS, code, 1), None);
+        }
+        assert_eq!(volume_button(EV_KEY, KEY_POWER, 1), None);
     }
 
     #[test]

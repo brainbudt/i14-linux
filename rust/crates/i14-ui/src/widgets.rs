@@ -2,6 +2,7 @@
 //! `i14ui/widgets.py`. Instead of calling callbacks, widgets return what
 //! happened (clicked, row tapped, key pressed) and the page acts on it.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::canvas::{Canvas, Rgb};
@@ -279,6 +280,8 @@ pub struct TextField {
     pub maxlen: usize,
     pub value: String,
     pub show: bool,
+    // None follows the end, including when a caller supplies an initial value.
+    cursor: Option<usize>,
 }
 
 /// Python's `str.isprintable()` for one character, close enough for keyboard input.
@@ -295,23 +298,66 @@ impl TextField {
             maxlen,
             value: String::new(),
             show: false,
+            cursor: None,
         }
     }
 
+    /// Insertion point in Unicode scalar values.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+            .unwrap_or(usize::MAX)
+            .min(self.value.chars().count())
+    }
+
     pub fn key(&mut self, k: Key) -> bool {
-        match k.name {
+        let len = self.value.chars().count();
+        let cur = self.cursor();
+        let byte = |pos| {
+            self.value
+                .char_indices()
+                .nth(pos)
+                .map_or(self.value.len(), |(i, _)| i)
+        };
+        let next = match k.name {
+            KeyName::Named("left") => cur.saturating_sub(1),
+            KeyName::Named("right") => (cur + 1).min(len),
+            KeyName::Named("home") => 0,
+            KeyName::Named("end") => len,
             KeyName::Named("backspace") => {
-                self.value.pop();
-                true
+                let prev = cur.saturating_sub(1);
+                self.value.replace_range(byte(prev)..byte(cur), "");
+                prev
             }
-            KeyName::Char(ch)
-                if !k.ctrl && printable(ch) && self.value.chars().count() < self.maxlen =>
-            {
-                self.value.push(ch);
-                true
+            KeyName::Named("delete") => {
+                self.value.replace_range(byte(cur)..byte(cur + 1), "");
+                cur
             }
-            _ => false,
+            KeyName::Char(ch) if !k.ctrl && printable(ch) && len < self.maxlen => {
+                self.value.insert(byte(cur), ch);
+                cur + 1
+            }
+            _ => return false,
+        };
+        self.cursor = (next < self.value.chars().count()).then_some(next);
+        true
+    }
+
+    fn window(&self, font: &Font) -> (usize, usize) {
+        let n = (self.rect.w.saturating_sub(40).max(0) as usize) / font.w.max(1);
+        let end_start = self.value.chars().count().saturating_sub(n);
+        (self.cursor().saturating_sub(n / 2).min(end_start), n)
+    }
+
+    pub fn tap(&mut self, x: i32, y: i32, font: &Font) -> bool {
+        if !self.rect.contains(x, y) {
+            return false;
         }
+        let (start, n) = self.window(font);
+        let dx = x.saturating_sub(self.rect.x).saturating_sub(16).max(0) as usize;
+        let col = (dx + font.w / 2) / font.w.max(1);
+        let pos = start + col.min(n);
+        self.cursor = (pos < self.value.chars().count()).then_some(pos);
+        true
     }
 
     pub fn draw(&self, c: &mut Canvas, font: &Font, small: &Font) -> i32 {
@@ -320,29 +366,30 @@ impl TextField {
         let fy = y + small.h as i32 + 8;
         let fh = h - small.h as i32 - 8;
         c.fill(x, fy, w, fh, PANEL);
-        let len = self.value.chars().count();
-        let text = if self.secret && !self.show {
-            "*".repeat(len)
-        } else {
-            self.value.clone()
-        };
-        let n = floor_div(w - 40, font.w as i32).max(0) as usize;
-        // Python's text[-0:] is the whole text.
-        let shown: String = if len > n && n > 0 {
-            text.chars().skip(len - n).collect()
-        } else {
-            text
-        };
-        c.text(
-            x + 16,
-            fy + floor_div(fh - font.h as i32, 2),
-            &(shown + "_"),
-            font,
-            FG,
-            PANEL,
-            1,
-            None,
-        )
+        let (start, n) = self.window(font);
+        let mut shown: String = self
+            .value
+            .chars()
+            .skip(start)
+            .take(n)
+            .map(|ch| if self.secret && !self.show { '*' } else { ch })
+            .collect();
+        let cy = fy + floor_div(fh - font.h as i32, 2);
+        let cursor = self.cursor();
+        if cursor == self.value.chars().count() {
+            shown.push('_');
+        }
+        let width = c.text(x + 16, cy, &shown, font, FG, PANEL, 1, None);
+        if cursor < self.value.chars().count() {
+            c.fill(
+                x + 16 + ((cursor - start) * font.w) as i32,
+                cy,
+                2,
+                font.h as i32,
+                FG,
+            );
+        }
+        width
     }
 }
 
@@ -408,20 +455,44 @@ fn layout(name: Layout) -> Vec<Vec<KeyDef>> {
     }
 }
 
-fn terminal_row() -> Vec<KeyDef> {
-    let k = |l: &'static str, o: &'static str, w: f64| (Some(l), Some(o), w);
-    vec![
-        k("esc", "esc", 1.0),
-        k("tab", "tab", 1.0),
-        k("ctrl", "ctrl", 1.2),
-        k("←", "left", 1.0),
-        k("↓", "down", 1.0),
-        k("↑", "up", 1.0),
-        k("→", "right", 1.0),
-        k("|", "|", 0.9),
-        k("-", "-", 0.9),
-        k("/", "/", 1.0),
+fn terminal_rows() -> [Vec<KeyDef>; 2] {
+    let row = |keys: &[(&'static str, &'static str)]| {
+        keys.iter()
+            .map(|&(label, out)| (Some(label), Some(out), 1.0))
+            .collect()
+    };
+    [
+        row(&[
+            ("ESC", "esc"),
+            ("TAB", "tab"),
+            ("CTRL", "ctrl"),
+            ("ALT", "alt"),
+            ("←", "left"),
+            ("↓", "down"),
+            ("↑", "up"),
+            ("→", "right"),
+            ("|", "|"),
+            ("-", "-"),
+        ]),
+        row(&[
+            ("HOME", "home"),
+            ("END", "end"),
+            ("PGUP", "pgup"),
+            ("PGDN", "pgdn"),
+            ("DEL", "delete"),
+            ("^C", "^C"),
+            ("^D", "^D"),
+            ("^L", "^L"),
+            ("/", "/"),
+            ("~", "~"),
+        ]),
     ]
+}
+
+fn alternate(out: &str) -> Option<&'static str> {
+    let ch = single_char(out)?;
+    let i = "qwertyuiopasdfghjklzxcvbnm,.".find(ch)?;
+    "1234567890@#$_&-+()*\"':;!?<>".get(i..i + 1)
 }
 
 fn arrow_fallback(label: &str) -> Option<&'static str> {
@@ -434,8 +505,10 @@ fn arrow_fallback(label: &str) -> Option<&'static str> {
     })
 }
 
-const REPEAT: [&str; 5] = ["backspace", "left", "right", "up", "down"];
-const MODIFIERS: [&str; 5] = ["shift", "sym", "abc", "more", "ctrl"];
+const REPEAT: [&str; 6] = ["backspace", "left", "right", "up", "down", "delete"];
+const LONG_PRESS: Duration = Duration::from_millis(350);
+const TRACKPAD_STEP: i32 = 32;
+const MODIFIERS: [&str; 6] = ["shift", "sym", "abc", "more", "ctrl", "alt"];
 const REPEAT_DELAY: Duration = Duration::from_millis(450);
 const REPEAT_EVERY: Duration = Duration::from_millis(80);
 
@@ -468,6 +541,14 @@ pub struct Keyboard {
     /// 0 off, 1 next letter, 2 caps lock.
     pub shift: u8,
     pub ctrl: bool,
+    pub ctrl_lock: bool,
+    pub alt: bool,
+    // One pending key. A rollover commits its predecessor in press order.
+    owner: Option<i32>,
+    retired: BTreeSet<i32>,
+    alternate: Option<&'static str>,
+    track_x: i32,
+    dragged: bool,
     pub active: Option<KeyRect>,
     pub repeat_at: Option<Instant>,
     pub repeated: bool,
@@ -485,6 +566,13 @@ impl Keyboard {
             layout: Layout::Letters,
             shift: 0,
             ctrl: false,
+            ctrl_lock: false,
+            alt: false,
+            owner: None,
+            retired: BTreeSet::new(),
+            alternate: None,
+            track_x: 0,
+            dragged: false,
             active: None,
             repeat_at: None,
             repeated: false,
@@ -494,8 +582,18 @@ impl Keyboard {
         k
     }
 
+    fn row_heights(&self) -> (i32, i32) {
+        if self.bottom <= 800 {
+            // Leave 360 px for terminal text below the status bar and toolbar.
+            (40, 28)
+        } else {
+            (Self::ROW_H, Self::ROW_H / 2)
+        }
+    }
+
     pub fn height(&self) -> i32 {
-        Self::ROW_H * if self.terminal_row { 5 } else { 4 }
+        let (typing, shortcut) = self.row_heights();
+        4 * typing + if self.terminal_row { 2 * shortcut } else { 0 }
     }
 
     pub fn top(&self) -> i32 {
@@ -503,13 +601,17 @@ impl Keyboard {
     }
 
     fn build(&mut self) {
-        let mut rows = layout(self.layout);
-        if self.terminal_row {
-            rows.insert(0, terminal_row());
-        }
+        let (row_height, shortcut_height) = self.row_heights();
+        let extras = self
+            .terminal_row
+            .then(terminal_rows)
+            .into_iter()
+            .flatten()
+            .map(|row| (row, shortcut_height));
+        let rows = extras.chain(layout(self.layout).into_iter().map(|row| (row, row_height)));
         self.keys.clear();
         let mut y = self.top();
-        for row in rows {
+        for (row, height) in rows {
             let units: f64 = row.iter().fold(0.0, |s, k| s + k.2);
             let unit = self.width as f64 / units;
             let mut x = 0.0f64;
@@ -519,21 +621,44 @@ impl Keyboard {
                     // Drawn with a small gap; the gap still belongs to the key.
                     let (x0, x1) = (x as i32, (x + w) as i32);
                     self.keys.push(KeyRect {
-                        rect: rect(x0 + 3, y + 4, x1 - x0 - 6, Self::ROW_H - 8),
+                        rect: rect(x0 + 3, y + 4, x1 - x0 - 6, height - 8),
                         label,
                         out,
-                        hit: rect(x0, y, x1 - x0, Self::ROW_H),
+                        hit: rect(x0, y, x1 - x0, height),
                     });
                 }
                 x += w;
             }
-            y += Self::ROW_H;
+            y += height;
         }
     }
 
     pub fn set_terminal_row(&mut self, on: bool) {
+        self.cancel();
+        if !on {
+            self.ctrl = false;
+            self.ctrl_lock = false;
+            self.alt = false;
+        }
         self.terminal_row = on;
         self.build();
+    }
+
+    pub fn resize(&mut self, width: i32, bottom: i32) {
+        self.cancel();
+        self.width = width.max(0);
+        self.bottom = bottom.max(0);
+        self.build();
+    }
+
+    pub fn cancel(&mut self) {
+        self.owner = None;
+        self.retired.clear();
+        self.active = None;
+        self.repeat_at = None;
+        self.repeated = false;
+        self.alternate = None;
+        self.dragged = false;
     }
 
     pub fn key_at(&self, x: i32, y: i32) -> Option<KeyRect> {
@@ -547,7 +672,8 @@ impl Keyboard {
                 .active
                 .is_some_and(|a| a.out == k.out && a.rect == k.rect)
                 || (k.out == "shift" && self.shift != 0)
-                || (k.out == "ctrl" && self.ctrl);
+                || (k.out == "ctrl" && self.ctrl)
+                || (k.out == "alt" && self.alt);
             let one = single_char(k.out);
             let modifier = MODIFIERS.contains(&k.out) || k.out == "backspace" || k.out == "enter";
             let bg = if lit {
@@ -565,63 +691,151 @@ impl Keyboard {
             }
             if k.out == "shift" && self.shift == 2 {
                 text = "CAPS".into();
+            } else if k.out == "ctrl" && self.ctrl_lock {
+                text = "LOCK".into();
             } else if one.is_some_and(char::is_alphabetic) && self.shift != 0 {
                 text = k.label.to_uppercase();
             }
             c.fill(k.rect.x, k.rect.y, k.rect.w, k.rect.h, bg);
             center_text(c, k.rect, &text, font, FG, bg, 1);
         }
+        // Non-terminal keyboards are also used for passwords.
+        if let Some(k) = self
+            .active
+            .filter(|k| self.terminal_row && k.out != " " && single_char(k.out).is_some())
+        {
+            let label = self.alternate.unwrap_or(k.out);
+            let text = if self.shift != 0 {
+                label.to_ascii_uppercase()
+            } else {
+                label.to_string()
+            };
+            let w = k.rect.w.max(font.w as i32 + 10).min(c.w);
+            let h = (font.h as i32 + 14).min(c.h);
+            let x = (k.rect.x + (k.rect.w - w) / 2).clamp(0, c.w - w);
+            let y = (k.rect.y - h).clamp(0, c.h - h);
+            c.fill(x, y, w, h, ACCENT);
+            center_text(c, rect(x, y, w, h), &text, font, BG, ACCENT, 1);
+        }
     }
 
-    fn arm(&mut self, k: Option<KeyRect>, now: Instant) {
+    fn arm(&mut self, k: Option<KeyRect>, x: i32, now: Instant) {
         self.active = k;
         self.repeated = false;
-        self.repeat_at = k
-            .filter(|k| REPEAT.contains(&k.out))
-            .map(|_| now + REPEAT_DELAY);
+        self.dragged = false;
+        self.track_x = x;
+        self.alternate = None;
+        self.repeat_at = k.and_then(|key| {
+            if REPEAT.contains(&key.out) {
+                now.checked_add(REPEAT_DELAY)
+            } else if self.layout == Layout::Letters && alternate(key.out).is_some() {
+                now.checked_add(LONG_PRESS)
+            } else {
+                None
+            }
+        });
     }
 
-    /// (handled, key typed).
+    fn finish(&mut self, now: Instant) -> Option<Key> {
+        let key = self.active?;
+        if self.repeated || self.dragged {
+            return None;
+        }
+        let out = if self.repeat_at.is_some_and(|at| at <= now) && self.layout == Layout::Letters {
+            alternate(key.out).unwrap_or(key.out)
+        } else {
+            key.out
+        };
+        self.press(out)
+    }
+
+    /// Legacy single-contact API: at most one trackpad step per motion event.
     pub fn touch(&mut self, ev: Gesture, now: Instant) -> (bool, Option<Key>) {
-        match ev {
+        let (handled, keys) = self.contact(0, ev, now, 1);
+        (handled, keys.into_iter().next())
+    }
+
+    pub fn touch_slot(&mut self, slot: i32, ev: Gesture, now: Instant) -> (bool, Vec<Key>) {
+        self.contact(slot, ev, now, i32::MAX)
+    }
+
+    fn contact(
+        &mut self,
+        slot: i32,
+        ev: Gesture,
+        now: Instant,
+        max_steps: i32,
+    ) -> (bool, Vec<Key>) {
+        let mut keys = Vec::new();
+        let (x, y, released) = match ev {
             Gesture::Down(x, y) => {
-                if y < self.top() {
-                    return (false, None);
+                self.retired.remove(&slot);
+                let mut key = self.key_at(x, y);
+                if key.is_none() {
+                    return (y >= self.top() && y < self.bottom, keys);
                 }
-                let k = self.key_at(x, y);
-                self.arm(k, now);
-                (true, None)
-            }
-            Gesture::Move(_, y) if self.active.is_none() => (y >= self.top(), None),
-            Gesture::Move(x, y) => {
-                let k = self.key_at(x, y);
-                if k != self.active {
-                    self.arm(k, now);
+                if let Some(prev) = self.owner.filter(|&prev| prev != slot) {
+                    self.retired.insert(prev);
+                    keys.extend(self.finish(now));
+                    // The previous thumb may have switched layouts.
+                    key = self.key_at(x, y);
                 }
-                (true, None)
+                self.owner = Some(slot);
+                self.arm(key, x, now);
+                return (true, keys);
             }
-            Gesture::Up(_, y) => {
-                let k = self.active.take();
-                let repeated = std::mem::replace(&mut self.repeated, false);
-                self.repeat_at = None;
-                let typed = match k {
-                    Some(k) if !repeated => self.press(k.out),
-                    _ => None,
-                };
-                (k.is_some() || y >= self.top(), typed)
+            Gesture::Move(x, y) => (x, y, false),
+            Gesture::Up(x, y) => (x, y, true),
+        };
+        if self.retired.contains(&slot) {
+            if released {
+                self.retired.remove(&slot);
+            }
+            return (true, keys);
+        }
+        if self.owner != Some(slot) {
+            return (y >= self.top() && y < self.bottom, keys);
+        }
+        if self.active.is_some_and(|key| key.out == " ") {
+            // Ignore off-screen deltas and keep the fractional step when reversing.
+            let x = x.clamp(0, self.width.max(0));
+            let steps = ((x - self.track_x) / TRACKPAD_STEP).clamp(-max_steps, max_steps);
+            if steps != 0 {
+                self.dragged = true;
+                let out = if steps < 0 { "left" } else { "right" };
+                self.track_x += steps * TRACKPAD_STEP;
+                for _ in 0..steps.unsigned_abs() {
+                    keys.extend(self.press(out));
+                }
+            }
+        } else if !released && self.active.is_some() && self.alternate.is_none() {
+            let key = self.key_at(x, y);
+            if key != self.active {
+                self.arm(key, x, now);
             }
         }
+        if released {
+            keys.extend(self.finish(now));
+            self.owner = None;
+            self.arm(None, x, now);
+        }
+        (true, keys)
     }
 
-    /// Key repeat while backspace or an arrow is held.
+    /// Commit a long-press alternate once, or repeat a held editing key.
     pub fn tick(&mut self, now: Instant) -> Option<Key> {
         let k = self.active?;
-        if self.repeat_at.is_some_and(|t| now >= t) {
-            self.repeat_at = Some(now + REPEAT_EVERY);
-            self.repeated = true;
+        if now < self.repeat_at? {
+            return None;
+        }
+        self.repeated = true;
+        if REPEAT.contains(&k.out) {
+            self.repeat_at = now.checked_add(REPEAT_EVERY);
             return self.press(k.out);
         }
-        None
+        self.repeat_at = None;
+        self.alternate = alternate(k.out);
+        self.press(self.alternate?)
     }
 
     fn press(&mut self, out: &'static str) -> Option<Key> {
@@ -635,7 +849,28 @@ impl Keyboard {
                 };
                 self.build();
             }
-            "ctrl" => self.ctrl = !self.ctrl,
+            "ctrl" => {
+                (self.ctrl, self.ctrl_lock) = match (self.ctrl, self.ctrl_lock) {
+                    (false, _) => (true, false),
+                    (true, false) => (true, true),
+                    (true, true) => (false, false),
+                };
+            }
+            "alt" => self.alt = !self.alt,
+            "^C" | "^D" | "^L" => {
+                self.ctrl = self.ctrl_lock;
+                self.alt = false;
+                let ch = match out {
+                    "^C" => 'c',
+                    "^D" => 'd',
+                    _ => 'l',
+                };
+                return Some(Key {
+                    name: KeyName::Char(ch),
+                    ctrl: true,
+                    alt: false,
+                });
+            }
             _ => {
                 let name = match single_char(out) {
                     Some(ch) if ch.is_alphabetic() && self.shift != 0 => {
@@ -647,11 +882,11 @@ impl Keyboard {
                     Some(ch) => KeyName::Char(ch),
                     None => KeyName::Named(out),
                 };
-                let ctrl = std::mem::replace(&mut self.ctrl, false);
+                let ctrl = std::mem::replace(&mut self.ctrl, self.ctrl_lock);
                 return Some(Key {
                     name,
                     ctrl,
-                    alt: false,
+                    alt: std::mem::take(&mut self.alt),
                 });
             }
         }
@@ -722,6 +957,213 @@ mod tests {
         assert_eq!(tap(&mut k, "up"), Some(Key::plain(KeyName::Named("up"))));
         tap(&mut k, "sym");
         assert_eq!(k.layout, Layout::Sym);
+    }
+
+    fn point(k: &Keyboard, out: &str) -> (i32, i32) {
+        let r = k.keys.iter().find(|k| k.out == out).unwrap().hit;
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    fn tap(k: &mut Keyboard, out: &str, now: Instant) -> Option<Key> {
+        let (x, y) = point(k, out);
+        k.touch(Gesture::Down(x, y), now);
+        k.touch(Gesture::Up(x, y), now).1
+    }
+
+    fn letter(ch: char) -> Key {
+        Key::plain(KeyName::Char(ch))
+    }
+    fn named(name: &'static str) -> Key {
+        Key::plain(KeyName::Named(name))
+    }
+
+    #[test]
+    fn terminal_shortcuts_and_modifiers() {
+        let now = Instant::now();
+        let mut k = Keyboard::new(720, 1600, true);
+        for name in [
+            "esc", "tab", "home", "end", "pgup", "pgdn", "delete", "left", "down", "up", "right",
+        ] {
+            assert_eq!(tap(&mut k, name, now), Some(named(name)));
+        }
+        for (shortcut, ch) in [("^C", 'c'), ("^D", 'd'), ("^L", 'l')] {
+            tap(&mut k, "alt", now);
+            assert_eq!(
+                tap(&mut k, shortcut, now),
+                Some(Key {
+                    ctrl: true,
+                    ..letter(ch)
+                })
+            );
+        }
+        tap(&mut k, "ctrl", now);
+        tap(&mut k, "ctrl", now);
+        tap(&mut k, "alt", now);
+        assert!(k.ctrl_lock && k.alt);
+        assert_eq!(
+            tap(&mut k, "b", now),
+            Some(Key {
+                ctrl: true,
+                alt: true,
+                ..letter('b')
+            })
+        );
+        assert_eq!(
+            tap(&mut k, "x", now),
+            Some(Key {
+                ctrl: true,
+                ..letter('x')
+            })
+        );
+        tap(&mut k, "ctrl", now);
+        assert_eq!(tap(&mut k, "c", now), Some(letter('c')));
+    }
+
+    #[test]
+    fn rollover_commits_in_down_order_and_ignores_late_lifts() {
+        let mut k = Keyboard::new(720, 1600, true);
+        let now = Instant::now();
+        let (x, y) = point(&k, "a");
+        let (u, v) = point(&k, "s");
+        for first_up in [0, 1] {
+            assert_eq!(k.touch_slot(0, Gesture::Down(x, y), now), (true, vec![]));
+            assert_eq!(
+                k.touch_slot(1, Gesture::Down(u, v), now),
+                (true, vec![letter('a')])
+            );
+            assert!(k.touch_slot(0, Gesture::Move(u, v), now).1.is_empty());
+            let mut got = Vec::new();
+            for slot in [first_up, 1 - first_up] {
+                got.extend(k.touch_slot(slot, Gesture::Up(u, v), now).1);
+            }
+            assert_eq!(got, [letter('s')]);
+        }
+    }
+
+    #[test]
+    fn long_presses_emit_once_with_or_without_a_timer_tick() {
+        let mut k = Keyboard::new(720, 1600, true);
+        let now = Instant::now();
+        for (key, alt) in [
+            ("q", '1'),
+            ("p", '0'),
+            ("a", '@'),
+            ("l", ')'),
+            ("z", '*'),
+            ("m", '?'),
+            (",", '<'),
+            (".", '>'),
+        ] {
+            let (x, y) = point(&k, key);
+            k.touch(Gesture::Down(x, y), now);
+            assert_eq!(k.tick(now + LONG_PRESS - Duration::from_millis(1)), None);
+            assert_eq!(k.tick(now + LONG_PRESS), Some(letter(alt)));
+            assert_eq!(k.tick(now + REPEAT_DELAY), None);
+            assert_eq!(k.touch(Gesture::Up(x, y), now + REPEAT_DELAY).1, None);
+            k.touch(Gesture::Down(x, y), now);
+            assert_eq!(
+                k.touch(Gesture::Up(x, y), now + LONG_PRESS).1,
+                Some(letter(alt))
+            );
+        }
+        for key in ["left", "up", "right", "down", "delete", "backspace"] {
+            let (x, y) = point(&k, key);
+            k.touch(Gesture::Down(x, y), now);
+            assert_eq!(k.tick(now + REPEAT_DELAY), Some(named(key)));
+            assert_eq!(k.tick(now + REPEAT_DELAY + REPEAT_EVERY), Some(named(key)));
+            assert!(k
+                .touch(Gesture::Up(x, y), now + REPEAT_DELAY + REPEAT_EVERY)
+                .1
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn space_drag_keeps_remainder_and_consumes_lift() {
+        let mut k = Keyboard::new(720, 1600, true);
+        let now = Instant::now();
+        let (x, y) = point(&k, " ");
+        k.touch_slot(4, Gesture::Down(x, y), now);
+        assert!(k
+            .touch_slot(4, Gesture::Move(x + TRACKPAD_STEP - 1, y), now)
+            .1
+            .is_empty());
+        assert_eq!(
+            k.touch_slot(4, Gesture::Move(x + 2 * TRACKPAD_STEP + 4, y), now)
+                .1,
+            [named("right"); 2]
+        );
+        assert_eq!(
+            k.touch_slot(4, Gesture::Move(x, y), now).1,
+            [named("left"); 2]
+        );
+        assert!(k.touch_slot(4, Gesture::Up(x, y), now).1.is_empty());
+        assert_eq!(tap(&mut k, " ", now), Some(letter(' ')));
+    }
+
+    #[test]
+    fn resize_rebuilds_hits_and_cancels_the_old_press() {
+        let mut k = Keyboard::new(720, 1600, true);
+        let now = Instant::now();
+        let (x, y) = point(&k, "q");
+        k.touch_slot(1, Gesture::Down(x, y), now);
+        k.resize(1600, 720);
+        assert_eq!(k.top(), 720 - k.height());
+        assert!(k.key_at(x, y).is_none());
+        assert!(k.touch_slot(1, Gesture::Up(x, y), now).1.is_empty());
+        let (x, y) = point(&k, "p");
+        assert!(x > 720 && y < 720);
+        assert_eq!(tap(&mut k, "p", now), Some(letter('p')));
+    }
+
+    #[test]
+    fn preview_pixels_follow_character_and_alternate() {
+        let font = Font::parse(&crate::font::tests::tiny()).unwrap();
+        let mut c = Canvas::new(720, 600, None);
+        let mut k = Keyboard::new(720, 600, true);
+        let now = Instant::now();
+        tap(&mut k, "shift", now);
+        let (x, y) = point(&k, "a");
+        k.touch(Gesture::Down(x, y), now);
+        let r = k.active.unwrap().rect;
+        let py = r.y - (font.h as i32 + 14);
+        let last_glyph_pixel = r.x + (r.w - font.w as i32) / 2 + 7;
+        k.draw(&mut c, &font);
+        assert_eq!(c.pixel(r.x, py), ACCENT);
+        assert_eq!(c.pixel(last_glyph_pixel, py + 7), BG); // A: solid first row
+        assert_eq!(k.tick(now + LONG_PRESS), Some(letter('@')));
+        k.draw(&mut c, &font);
+        assert_eq!(c.pixel(last_glyph_pixel, py + 7), ACCENT); // @ uses fallback glyph
+        k.touch(Gesture::Up(x, y), now + LONG_PRESS);
+        k.draw(&mut c, &font);
+        assert_ne!(c.pixel(r.x, py), ACCENT);
+    }
+
+    #[test]
+    fn text_field_edits_unicode_at_the_visible_cursor() {
+        let font = Font::parse(&crate::font::tests::tiny()).unwrap();
+        let mut f = TextField::new(rect(10, 0, 72, 100), "Password", true, 6);
+        f.value = "aé中💡yz".into();
+        assert_eq!(f.cursor(), 6);
+        assert!(!f.key(letter('!')));
+        // Four visible cells at the end: the second starts after 中.
+        assert!(f.tap(10 + 16 + 8, 50, &font));
+        assert_eq!(f.cursor(), 3);
+        assert!(f.key(named("delete")));
+        assert!(f.key(letter('€')));
+        assert_eq!(f.value, "aé中€yz");
+        f.key(named("left"));
+        f.key(named("backspace"));
+        assert_eq!((f.value.as_str(), f.cursor()), ("aé€yz", 2));
+        f.key(named("home"));
+        f.key(named("backspace"));
+        f.key(named("right"));
+        f.key(letter('ñ'));
+        assert_eq!(f.value, "añé€yz");
+        f.key(named("end"));
+        f.key(named("delete"));
+        assert_eq!(f.cursor(), 6);
+        assert!(!f.tap(0, 0, &font));
     }
 
     #[test]

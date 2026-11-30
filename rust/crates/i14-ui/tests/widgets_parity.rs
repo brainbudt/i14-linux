@@ -1,13 +1,11 @@
-//! Widgets against `i14ui/widgets.py`: the on-screen keyboard layout always,
+//! Widgets against `i14ui/widgets.py`: layouts outside the terminal extras,
 //! and drawn pixels when I14_FONTS points at the Terminus fonts. Needs `python3`.
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Instant;
 
 use i14_ui::canvas::Canvas;
 use i14_ui::font::Font;
-use i14_ui::input::Gesture;
 use i14_ui::widgets::*;
 use serde_json::{json, Value};
 
@@ -74,7 +72,58 @@ print(json.dumps(out))
             );
         }
     }
-    assert_eq!(json!(got), want);
+    for (i, got) in got.iter().enumerate() {
+        let want = want[i].as_array().unwrap();
+        if (3..6).contains(&i) {
+            assert_eq!(got, want, "password layout");
+        } else {
+            // The Python rollback has one row of 10 extras. Rust uses two rows
+            // of 10 in the same space. All typing rows still match exactly.
+            assert_eq!(&want[10..], &got[20..]);
+            assert!(want[..10].iter().all(|k| k[2] != "alt"));
+            let extras: Vec<_> = got[..20].iter().map(|k| k[2].as_str().unwrap()).collect();
+            assert_eq!(
+                extras,
+                [
+                    "esc", "tab", "ctrl", "alt", "left", "down", "up", "right", "|", "-", "home",
+                    "end", "pgup", "pgdn", "delete", "^C", "^D", "^L", "/", "~"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn all_terminal_shortcuts_have_disjoint_hits_in_both_orientations() {
+    let extras = [
+        "esc", "tab", "ctrl", "alt", "left", "down", "up", "right", "|", "-", "home", "end",
+        "pgup", "pgdn", "delete", "^C", "^D", "^L", "/", "~",
+    ];
+    for (width, bottom, height) in [(720, 1600, 460), (1600, 720, 216)] {
+        let k = Keyboard::new(width, bottom, true);
+        assert_eq!(k.height(), height);
+        // The terminal toolbar takes 60 px, and the grid has 4 px of padding.
+        assert!(k.top() - i14_ui::app::BAR_H - 60 - 4 >= 360);
+        for (i, out) in extras.iter().enumerate() {
+            let key = k.keys[i];
+            assert_eq!(key.out, *out);
+            let r = key.rect;
+            for x in [r.x, r.x + r.w / 2, r.x + r.w - 1] {
+                for y in [r.y, r.y + r.h / 2, r.y + r.h - 1] {
+                    assert_eq!(k.key_at(x, y), Some(key));
+                }
+            }
+            let h = key.hit;
+            for other in k.keys.iter().filter(|other| **other != key) {
+                let o = other.hit;
+                assert!(
+                    h.x + h.w <= o.x || o.x + o.w <= h.x || h.y + h.h <= o.y || o.y + o.h <= h.y,
+                    "{out} overlaps {}",
+                    other.out
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -114,7 +163,7 @@ empty.draw(c, mid, small)
 f = w.TextField((40, 700, 640, 120), "Wachtwoord", secret=True)
 f.value = "geheim-wachtwoord-dat-veel-te-lang-is-voor-het-veld"
 f.draw(c, mid, small)
-k = w.Keyboard(720, 1600, lambda key: None, terminal_row=True)
+k = w.Keyboard(720, 1600, lambda key: None, terminal_row=False)
 k.shift = 2
 k.ctrl = True
 k.active = k.keys[14]
@@ -158,12 +207,11 @@ sys.stdout.buffer.write(c.buf)
     let mut f = TextField::new(rect(40, 700, 640, 120), "Wachtwoord", true, 63);
     f.value = "geheim-wachtwoord-dat-veel-te-lang-is-voor-het-veld".into();
     f.draw(&mut c, &mid, &small);
-    let mut k = Keyboard::new(720, 1600, true);
+    let mut k = Keyboard::new(720, 1600, false);
     k.shift = 2;
     k.ctrl = true;
     k.active = Some(k.keys[14]);
     k.draw(&mut c, &mid);
-    let _ = (Gesture::Down(0, 0), Instant::now());
     assert_eq!(py.len(), c.buf.len());
     let first = py.iter().zip(&c.buf).position(|(a, b)| a != b);
     assert_eq!(

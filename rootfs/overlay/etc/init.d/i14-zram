@@ -1,0 +1,64 @@
+#!/sbin/openrc-run
+description="I14: compressed in-RAM swap (/dev/zram0)"
+
+: "${I14_ZRAM_SIZE_MB:=512}"
+: "${I14_ZRAM_PRIORITY:=100}"
+: "${I14_ZRAM_STREAMS:=4}"
+
+ZRAM_DEV="/dev/zram0"
+ZRAM_SYS="/sys/block/zram0"
+
+depend() {
+	after mdev sysctl
+	before localmount
+}
+
+start() {
+	ebegin "Starting I14 zram swap (${I14_ZRAM_SIZE_MB} MiB)"
+	case "$I14_ZRAM_SIZE_MB" in
+		''|*[!0-9]*|0)
+			eend 1 "I14_ZRAM_SIZE_MB must be a positive integer"
+			return 1
+			;;
+	esac
+	if [ ! -b "$ZRAM_DEV" ] || [ ! -w "$ZRAM_SYS/disksize" ]; then
+		eend 1 "zram device $ZRAM_DEV is not available"
+		return 1
+	fi
+	if grep -q "^${ZRAM_DEV}[[:space:]]" /proc/swaps 2>/dev/null; then
+		eend 0
+		return 0
+	fi
+	if [ -w "$ZRAM_SYS/reset" ]; then
+		echo 1 >"$ZRAM_SYS/reset" || { eend 1 "zram reset failed"; return 1; }
+	fi
+	if [ -w "$ZRAM_SYS/max_comp_streams" ]; then
+		echo "$I14_ZRAM_STREAMS" >"$ZRAM_SYS/max_comp_streams" 2>/dev/null || true
+	fi
+	bytes=$((I14_ZRAM_SIZE_MB * 1024 * 1024))
+	echo "$bytes" >"$ZRAM_SYS/disksize" || { eend 1 "zram disksize failed"; return 1; }
+	mkswap "$ZRAM_DEV" >/dev/null || {
+		echo 1 >"$ZRAM_SYS/reset" 2>/dev/null || true
+		eend 1 "mkswap failed"
+		return 1
+	}
+	if ! swapon -p "$I14_ZRAM_PRIORITY" "$ZRAM_DEV" 2>/dev/null; then
+		swapon "$ZRAM_DEV" || {
+			echo 1 >"$ZRAM_SYS/reset" 2>/dev/null || true
+			eend 1 "swapon failed"
+			return 1
+		}
+	fi
+	eend 0
+}
+
+stop() {
+	ebegin "Stopping I14 zram swap"
+	if grep -q "^${ZRAM_DEV}[[:space:]]" /proc/swaps 2>/dev/null; then
+		swapoff "$ZRAM_DEV" || { eend 1 "swapoff failed"; return 1; }
+	fi
+	if [ -w "$ZRAM_SYS/reset" ]; then
+		echo 1 >"$ZRAM_SYS/reset" 2>/dev/null || true
+	fi
+	eend 0
+}

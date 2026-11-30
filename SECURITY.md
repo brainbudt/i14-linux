@@ -34,3 +34,12 @@ hardened general-purpose operating system distribution:
   hashes (`--rescue-password-hash-file`), Wi-Fi credentials, Bluetooth link
   keys (`bt-keys`), firmware dumps and NVRAM/NVDATA must never be committed to
   Git.
+
+The optional `i14-web` dashboard is disabled by default and serves plain HTTP
+only on loopback (default `127.0.0.1:8080`). Supply a random bearer token
+through `--token-file PATH`. The file must be a regular file owned by the
+service user with owner-only permissions (for example, `0600`).
+For remote access, forward the port with
+`ssh -L 8080:127.0.0.1:8080 root@172.16.42.1` and open
+`http://127.0.0.1:8080/` on the client. The explicit
+`--allow-unauthenticated` option grants local clients access to service controls.

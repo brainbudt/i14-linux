@@ -163,7 +163,12 @@ fn lines<'a>(ls: impl IntoIterator<Item = &'a Vec<i14_ui::vt::Cell>>) -> Value {
 
 const KEYS: &[(&str, bool, bool)] = &[
     ("up", false, false),
-    ("home", false, true),
+    // Modified navigation uses xterm sequences in Rust; vt unit tests cover it.
+    ("down", false, false),
+    ("left", false, false),
+    ("right", false, false),
+    ("home", false, false),
+    ("end", false, false),
     ("c", true, false),
     ("[", true, true),
     (" ", true, false),
