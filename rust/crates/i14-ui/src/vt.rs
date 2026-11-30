@@ -802,7 +802,10 @@ impl Vt {
             _ => None,
         };
         if let Some(c) = arrow {
-            let mut out = if self.app_cursor {
+            let mut out = if ctrl || alt {
+                let modifier = 1 + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+                vec![0x1b, b'[', b'1', b';', b'0' + modifier]
+            } else if self.app_cursor {
                 b"\x1bO".to_vec()
             } else {
                 b"\x1b[".to_vec()
@@ -924,6 +927,21 @@ mod tests {
         assert_eq!(v.key_bytes("up", false, false), b"\x1b[A");
         v.feed(b"\x1b[?1h");
         assert_eq!(v.key_bytes("up", false, false), b"\x1bOA");
+        for (name, code) in [
+            ("up", 'A'),
+            ("down", 'B'),
+            ("left", 'D'),
+            ("right", 'C'),
+            ("home", 'H'),
+            ("end", 'F'),
+        ] {
+            for (ctrl, alt, modifier) in [(false, true, 3), (true, false, 5), (true, true, 7)] {
+                assert_eq!(
+                    v.key_bytes(name, ctrl, alt),
+                    format!("\x1b[1;{modifier}{code}").as_bytes()
+                );
+            }
+        }
         assert_eq!(v.key_bytes("c", true, false), [3]);
         assert_eq!(v.key_bytes("[", true, true), [0x1b, 0x1b]);
         assert_eq!(v.key_bytes("?", true, false), [0x7f]);

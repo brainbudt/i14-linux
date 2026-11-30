@@ -33,6 +33,15 @@ pub struct Session {
     child: Option<Child>,
 }
 
+fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 impl Session {
     /// `env` None: this process's environment.
     pub fn new(
@@ -119,10 +128,10 @@ impl Session {
                 Ok(())
             })
         };
+        process::set_nonblocking(master.as_raw_fd())?;
         let child = cmd.spawn()?;
         drop(cmd); // our copies of the slave: EOF/EIO reaches us when the shell ends
         let master = File::from(master);
-        process::set_nonblocking(master.as_raw_fd())?;
         self.master = Some(master);
         self.child = Some(child);
         let (c, r) = (self.vt.cols, self.vt.rows);
@@ -136,6 +145,26 @@ impl Session {
 
     pub fn alive(&self) -> bool {
         self.master.is_some()
+    }
+
+    /// A descendant can keep the slave open after the login shell exits.
+    pub fn poll_exited(&mut self) -> bool {
+        if !self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            return false;
+        }
+        self.child = None; // reaped: never signal this PID again
+        if let Some(master) = self.master.take() {
+            // A nonblocking PTY may return several short reads. Bound the drain
+            // so a descendant still writing cannot keep the event loop here.
+            let mut pending = Vec::new();
+            let _ = master.take(65536).read_to_end(&mut pending);
+            self.vt.feed(&pending);
+        }
+        true
     }
 
     pub fn set_size(&mut self, cols: usize, rows: usize) {
@@ -152,7 +181,7 @@ impl Session {
             return Ok(false);
         };
         let mut buf = vec![0u8; 65536];
-        let n = match m.read(&mut buf) {
+        let n = match read_retry(m, &mut buf) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
             Err(e) if e.raw_os_error() == Some(libc::EIO) => 0,
@@ -208,6 +237,53 @@ mod tests {
             s.read().unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn reaps_shell_even_with_a_descendant_holding_the_slave() {
+        let mut s = Session::new(
+            80,
+            4,
+            Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "trap '' HUP; sleep 3 & exit".into(),
+            ]),
+            None,
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        while !s.poll_exited() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(s.child.is_none() && !s.alive());
+    }
+
+    #[test]
+    fn modified_left_keys_reach_the_pty() {
+        let script = "stty raw -echo; echo READY; dd bs=1 count=12 2>/dev/null | od -An -tx1";
+        let mut s = Session::new(
+            80,
+            8,
+            Some(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+            None,
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while !s.vt.text().contains("READY") {
+            assert!(s.read().unwrap() && Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (ctrl, alt) in [(false, true), (true, false)] {
+            s.write(&s.vt.key_bytes("left", ctrl, alt));
+        }
+        run_until_ended(&mut s);
+        assert!(s
+            .vt
+            .text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("1b 5b 31 3b 33 44 1b 5b 31 3b 35 44"));
     }
 
     #[test]
@@ -305,5 +381,26 @@ mod tests {
     fn a_missing_program_leaves_an_ended_session() {
         let s = Session::new(10, 2, Some(vec!["/nonexistent/i14-shell".into()]), None);
         assert!(!s.alive());
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    #[test]
+    fn interrupted_read_retries_without_closing_the_shell() {
+        struct InterruptedOnce(bool);
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = 42;
+                Ok(1)
+            }
+        }
+        let mut buf = [0];
+        assert_eq!(read_retry(&mut InterruptedOnce(true), &mut buf).unwrap(), 1);
+        assert_eq!(buf, [42]);
     }
 }

@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 T=aarch64-unknown-linux-musl
-BINS="i14-ui i14-splash i14-battery-guard i14-cpufreq i14-netwatch i14-reboot-bootloader"
+BINS="i14-ui i14-splash i14-web i14-battery-guard i14-cpufreq i14-netwatch i14-reboot-bootloader"
 # The phone packages only (i14-tools is a host tool and links the Mac's zlib).
 mise exec -- cargo build --release --locked --target "$T" -p i14-ui -p i14-power -p i14-cpufreq -p i14-netwatch -p i14-util
 OUT=../rootfs/rust-bin

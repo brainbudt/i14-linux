@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+description="I14 web dashboard"
+command=/usr/libexec/i14-rs/i14-web
+supervisor=supervise-daemon
+respawn_delay=10
+
+: "${I14_WEB_BIND:=127.0.0.1:8080}"
+: "${I14_WEB_TOKEN_FILE:=/mnt/data/media/0/i14-linux/web.token}"
+command_args='--bind "$I14_WEB_BIND"'
+if [ "${I14_WEB_ALLOW_UNAUTHENTICATED:-no}" = yes ]; then
+	command_args="$command_args --allow-unauthenticated"
+else
+	command_args="$command_args"' --token-file "$I14_WEB_TOKEN_FILE"'
+fi
+
+depend() {
+	after i14-usbnet i14-wifi
+}
+
+start_pre() {
+	[ "${I14_WEB_ALLOW_UNAUTHENTICATED:-no}" = yes ] && return 0
+	[ -f "$I14_WEB_TOKEN_FILE" ] && [ -r "$I14_WEB_TOKEN_FILE" ] && [ -s "$I14_WEB_TOKEN_FILE" ] && return 0
+	eerror "i14-web requires a readable, nonempty token file: $I14_WEB_TOKEN_FILE"
+	return 1
+}
