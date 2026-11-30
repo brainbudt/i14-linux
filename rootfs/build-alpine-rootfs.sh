@@ -85,7 +85,7 @@ chown -R 0:0 "$R/root" "$R/etc" "$R/usr/sbin"
 
 # Services. sysinit: /dev is already populated by /i14init (no devtmpfs on 3.18).
 for s in devfs dmesg mdev i14-splash; do ln -sf /etc/init.d/$s "$R/etc/runlevels/sysinit/$s"; done
-for s in bootmisc hostname sysctl syslog seedrng i14-firewall; do
+for s in bootmisc hostname sysctl syslog seedrng i14-zram i14-firewall; do
 	[ -e "$R/etc/init.d/$s" ] && ln -sf /etc/init.d/$s "$R/etc/runlevels/boot/$s"
 done
 for s in networking sshd chronyd crond i14-power i14-cpufreq i14-usbnet i14-wifi i14-netwatch unbound i14-ui local; do
