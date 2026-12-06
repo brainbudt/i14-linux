@@ -135,6 +135,10 @@ impl Runner {
                 }
                 continue;
             }
+            if let Some((btn, pressed)) = input::volume_button(ev.kind, ev.code, ev.value) {
+                self.app.volume_button(btn, pressed);
+                continue;
+            }
             if ev.kind != EV_KEY || ev.code != KEY_POWER {
                 continue;
             }
@@ -174,14 +178,7 @@ impl Runner {
         fds.extend(self.touch.iter().map(|d| d.file.as_raw_fd()));
         fds.extend(self.kbds.iter().map(|d| d.file.as_raw_fd()));
         let cx = &mut self.app.cx;
-        if let Some(fd) = cx
-            .session
-            .as_ref()
-            .filter(|s| s.alive())
-            .and_then(|s| s.fd())
-        {
-            fds.push(fd);
-        }
+        fds.extend(cx.tabs.all_fds());
         let mon = cx.wifi.monitor_fd();
         fds.extend(mon);
         if cx.bt.on() {
@@ -210,9 +207,17 @@ impl Runner {
                 Ok(n) => {
                     // always parsed; acts only while the screen is on
                     for ev in input::events(&buf[..n]) {
-                        let g = self.touch[i].touch.feed(ev.kind, ev.code, ev.value);
-                        if let Some(g) = g.filter(|_| self.app.cx.screen.is_on()) {
-                            self.app.touch(g);
+                        let Ok(gestures) =
+                            self.touch[i].touch.feed_multi(ev.kind, ev.code, ev.value)
+                        else {
+                            self.app.cancel_input();
+                            self.app.cx.dirty = true;
+                            continue;
+                        };
+                        for g in gestures {
+                            if self.app.cx.screen.is_on() {
+                                self.app.touch_slot(g.slot, g.gesture);
+                            }
                         }
                     }
                 }
@@ -232,6 +237,14 @@ impl Runner {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => self.drop_fd(fd),
             }
+        }
+    }
+
+    fn read_tab(&mut self, fd: i32) {
+        let active = self.app.cx.tabs.active().and_then(|tab| tab.session.fd()) == Some(fd);
+        let alive = self.app.cx.tabs.read_fd(fd).unwrap_or(false);
+        if !alive || (active && matches!(self.app.stack.last(), Some(Page::Terminal(_)))) {
+            self.app.cx.dirty = true;
         }
     }
 
@@ -281,18 +294,8 @@ impl Runner {
         }
         let ready = i14_sys::poll_readable(&fds, (timeout * 1000.0) as i32).unwrap_or_default();
         for fd in ready {
-            let session_fd = self.app.cx.session.as_ref().and_then(|s| s.fd());
-            if session_fd == Some(fd) {
-                let s = self.app.cx.session.as_mut().unwrap();
-                // A read error other than the end of the shell ends the session too
-                // (Python would let it end the whole program).
-                let alive = s.read().unwrap_or_else(|_| {
-                    s.close();
-                    false
-                });
-                if !alive || matches!(self.app.stack.last(), Some(Page::Terminal(_))) {
-                    self.app.cx.dirty = true;
-                }
+            if self.app.cx.tabs.all_fds().contains(&fd) {
+                self.read_tab(fd);
             } else if Some(fd) == mon {
                 self.app.cx.wifi.events();
             } else if self.app.cx.bt.on() && self.app.cx.bt.fd() == Some(fd) {
@@ -301,6 +304,7 @@ impl Runner {
                 self.input(fd);
             }
         }
+        self.app.cx.dirty |= self.app.cx.tabs.poll_exited();
         let _ = self.app.cx.wifi.tick();
         self.app.cx.bt.step();
         if std::mem::take(&mut self.app.cx.bt.wake) {
@@ -351,6 +355,91 @@ mod tests {
     use super::*;
     use i14_config::Config;
     use std::io::Write;
+
+    #[test]
+    fn dropped_touch_while_holding_enter_does_not_submit() {
+        use crate::app::Spec;
+        use input::{
+            ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_SLOT, ABS_MT_TRACKING_ID, EV_ABS,
+        };
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let mut app = crate::app::tests::harness().app;
+        app.push(Spec::Hidden);
+        let enter = app
+            .page()
+            .keyboard()
+            .unwrap()
+            .keys
+            .iter()
+            .find(|k| k.out == "enter")
+            .unwrap()
+            .rect;
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        let mut runner = Runner::new(app, vec![], vec![File::from(OwnedFd::from(reader))], vec![]);
+        let mut send = |runner: &mut Runner, events: &[(u16, u16, i32)]| {
+            for &(kind, code, value) in events {
+                let mut raw = [0u8; input::EVENT_SIZE];
+                raw[16..18].copy_from_slice(&kind.to_ne_bytes());
+                raw[18..20].copy_from_slice(&code.to_ne_bytes());
+                raw[20..24].copy_from_slice(&value.to_ne_bytes());
+                writer.write_all(&raw).unwrap();
+            }
+            runner.input(fd);
+        };
+        let down = [
+            (EV_ABS, ABS_MT_SLOT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, 5),
+            (EV_ABS, ABS_MT_POSITION_X, enter.x + 3),
+            (EV_ABS, ABS_MT_POSITION_Y, enter.y + 3),
+            (EV_SYN, SYN_REPORT, 0),
+        ];
+        send(&mut runner, &down);
+        assert_eq!(
+            runner.app.page().keyboard().unwrap().active.unwrap().out,
+            "enter"
+        );
+        send(
+            &mut runner,
+            &[
+                (EV_SYN, SYN_DROPPED, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert!(
+            matches!(runner.app.page(),Page::Hidden(p) if !p.focus_pw && p.keyboard.active.is_none())
+        );
+        send(&mut runner, &down);
+        send(
+            &mut runner,
+            &[(EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_SYN, SYN_REPORT, 0)],
+        );
+        assert!(matches!(runner.app.page(),Page::Hidden(p) if p.focus_pw));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_output_does_not_dirty_the_active_terminal() {
+        let mut app = crate::app::tests::harness().app;
+        app.cx.terminal_enabled = true;
+        app.push(crate::app::Spec::Terminal);
+        let tab = app.cx.tabs.active_mut().unwrap();
+        let background = tab.session.fd().unwrap();
+        tab.session.write(b"echo $((222+333))\r");
+        app.cx.tabs.new_tab(80, 24);
+        let mut runner = Runner::new(app, vec![], vec![], vec![]);
+        runner.app.cx.dirty = false;
+        assert!(!i14_sys::poll_readable(&[background], 2000)
+            .unwrap()
+            .is_empty());
+        runner.read_tab(background);
+        assert!(!runner.app.cx.dirty);
+        let active = runner.app.cx.tabs.active().unwrap().session.fd().unwrap();
+        runner.read_tab(active);
+        assert!(runner.app.cx.dirty);
+    }
 
     #[test]
     fn s7_bluetooth_state_is_published_after_waking_locks_the_phone() {

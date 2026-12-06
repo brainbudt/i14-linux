@@ -1,14 +1,11 @@
 //! Whole pages against `i14ui/app.py`: one scenario of taps, keys, back, lock
 //! and PIN entry runs in Python and in Rust with the same fakes (screen, Wi-Fi,
 //! a missing Bluetooth device, fixed time and battery), and every rendered frame
-//! must be identical. Needs `python3` and I14_FONTS (the Terminus fonts).
+//! is compared using the same PSF2 fonts. Set I14_FONTS to test with Terminus.
 //! The terminal page is left out: on macOS the Rust side has no pty.
 //!
-//! Deliberate difference (docs/RUST-MIGRATION.md): the Bluetooth page. The Rust interface pairs
-//! (visibility button, paired list, code dialog); the Python rollback stays scan-only. Frames
-//! drawn while the Bluetooth page is open are therefore not compared byte for byte; instead
-//! `bluetooth_page_is_the_only_deliberate_difference` checks that they do differ, that Python is
-//! still scan-only, and that every other frame still matches.
+//! Only the regions redesigned in Rust differ: the Home grid, Bluetooth pairing,
+//! the Hidden password toggle and the scrollable storage and fuel-gauge section.
 
 use std::cell::RefCell;
 use std::io;
@@ -457,6 +454,10 @@ fn page_name(p: &Page) -> &'static str {
         Page::Network(_) => "NetworkPage",
         Page::Hidden(_) => "HiddenPage",
         Page::Bluetooth(_) => "BluetoothPage",
+        Page::System(_) => "SystemPage",
+        Page::Docker(_) => "DockerPage",
+        Page::Apps(_) => "AppsPage",
+        Page::Files(_) => "FilesPage",
         Page::Settings(_) => "SettingsPage",
         Page::PinSet(_) => "PinSetPage",
         Page::Lock(_) => "LockPage",
@@ -464,10 +465,15 @@ fn page_name(p: &Page) -> &'static str {
     }
 }
 
-/// Frames, page names (for "page" ops) and the indices of frames drawn on the Bluetooth page.
-fn run_rust(ops: &[Value], fonts: &str, cfg: &str) -> (Vec<Vec<u8>>, Vec<String>, Vec<usize>) {
+/// Redesigned scanline ranges per frame, with exclusive ends.
+type ChangedRows = Vec<(usize, usize)>;
+fn run_rust(
+    ops: &[Value],
+    fonts: &std::path::Path,
+    cfg: &str,
+) -> (Vec<Vec<u8>>, Vec<String>, Vec<ChangedRows>) {
     let frames = Rc::new(RefCell::new(Vec::new()));
-    let f = |n: &str| Font::open(format!("{fonts}/{n}")).unwrap();
+    let f = |n: &str| Font::open(fonts.join(n)).unwrap();
     let fonts = Fonts {
         big: f("ter-132b.psf.gz"),
         mid: f("ter-124b.psf.gz"),
@@ -512,14 +518,39 @@ fn run_rust(ops: &[Value], fonts: &str, cfg: &str) -> (Vec<Vec<u8>>, Vec<String>
         Box::new(FakeEnv),
     );
     let mut pages = Vec::new();
-    let mut bt_frames = Vec::new();
+    let mut changed_rows = Vec::new();
     for op in ops {
         match op[0].as_str().unwrap() {
             "render" => {
-                if matches!(app.stack.last(), Some(Page::Bluetooth(_))) {
-                    bt_frames.push(frames.borrow().len());
+                changed_rows.push(match app.page() {
+                    Page::Home(_) => vec![(880, 1580)],
+                    Page::Bluetooth(_) => vec![(80, 1600)],
+                    Page::Hidden(p) => {
+                        let y = p.buttons[0].rect.y as usize;
+                        vec![(y, y + 100)]
+                    }
+                    Page::Settings(_) => vec![(810, 1040), (1360, 1600)],
+                    _ => Vec::new(),
+                });
+                app.render();
+                if matches!(app.page(), Page::Home(_)) {
+                    use i14_ui::widgets::{BG, PANEL};
+                    assert!(!app.cx.terminal_enabled);
+                    for y in [900, 1135, 1370] {
+                        for x in [30, 260, 490] {
+                            let expected = if (x, y) == (30, 900) { BG } else { PANEL };
+                            assert_eq!(app.canvas.pixel(x, y), expected, "home tile at {x},{y}");
+                        }
+                        for x in [245, 475] {
+                            assert_eq!(app.canvas.pixel(x, y), BG);
+                        }
+                    }
+                    for y in [1110, 1345] {
+                        for x in [30, 260, 490] {
+                            assert_eq!(app.canvas.pixel(x, y), BG);
+                        }
+                    }
                 }
-                app.render()
             }
             "tap" => {
                 let label = op[1].as_str().unwrap();
@@ -572,19 +603,44 @@ fn run_rust(ops: &[Value], fonts: &str, cfg: &str) -> (Vec<Vec<u8>>, Vec<String>
         }
     }
     let out = frames.borrow().clone();
-    (out, pages, bt_frames)
+    (out, pages, changed_rows)
 }
 
 #[test]
 fn pages_render_like_python() {
-    let Some(fonts) = std::env::var("I14_FONTS").ok() else {
-        eprintln!("skipped: set I14_FONTS to the Terminus font directory");
-        return;
-    };
     let tmp = std::env::temp_dir().join(format!("i14-app-parity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let out = tmp.join("frames");
     std::fs::create_dir_all(&out).unwrap();
+    // Exercise the complete scenario on hosts without Terminus, using distinct
+    // deterministic glyphs at each of the device's actual font dimensions.
+    let fonts = std::env::var_os("I14_FONTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let dir = tmp.join("fonts");
+            std::fs::create_dir(&dir).unwrap();
+            for (name, w, h) in [
+                ("ter-120n", 10u32, 20u32),
+                ("ter-124b", 12, 24),
+                ("ter-132b", 16, 32),
+            ] {
+                let size = w.div_ceil(8) * h;
+                let mut gz = flate2::write::GzEncoder::new(
+                    std::fs::File::create(dir.join(format!("{name}.psf.gz"))).unwrap(),
+                    flate2::Compression::fast(),
+                );
+                for value in [0x864ab572, 0, 32, 0, 256, size, h, w] {
+                    gz.write_all(&value.to_le_bytes()).unwrap();
+                }
+                for glyph in 0..=255u8 {
+                    for row in 0..size {
+                        gz.write_all(&[glyph.rotate_left(row % 8)]).unwrap();
+                    }
+                }
+                gz.finish().unwrap();
+            }
+            dir
+        });
     let ops = scenario();
     let lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rootfs/overlay/usr/lib");
     let mut child = Command::new("python3")
@@ -617,40 +673,23 @@ fn pages_render_like_python() {
     let mut lines: Vec<String> = stdout.lines().map(str::to_string).collect();
     let n: usize = lines.pop().unwrap().parse().unwrap();
 
-    let (frames, pages, bt_frames) =
-        run_rust(&ops, &fonts, tmp.join("rs-ui.json").to_str().unwrap());
-    eprintln!(
-        "{} frames, pages {:?}, Bluetooth frames {:?}",
-        n, lines, bt_frames
-    );
+    let (frames, pages, changes) = run_rust(&ops, &fonts, tmp.join("rs-ui.json").to_str().unwrap());
     assert_eq!(pages, lines, "page sequence");
     assert_eq!(frames.len(), n, "frame count");
-    // the deliberate difference: Bluetooth-page frames must differ (pairing UI vs scan-only)
-    assert_eq!(
-        bt_frames.len(),
-        3,
-        "the scenario draws the Bluetooth page three times"
-    );
-    for &i in &bt_frames {
+    for (i, (got, rows)) in frames.iter().zip(changes).enumerate() {
         let want = std::fs::read(out.join(format!("{i}.raw"))).unwrap();
-        assert_ne!(
-            want, frames[i],
-            "Bluetooth frame {i} is identical: is the difference gone?"
-        );
-    }
-    for (i, got) in frames.iter().enumerate() {
-        if bt_frames.contains(&i) {
-            continue;
+        assert_eq!(got.len(), 720 * 1600 * 4);
+        assert_eq!(got.len(), want.len());
+        for (y, (actual, reference)) in got.chunks(720 * 4).zip(want.chunks(720 * 4)).enumerate() {
+            if !rows.iter().any(|&(start, end)| (start..end).contains(&y)) {
+                assert!(
+                    actual == reference,
+                    "unexpected difference on frame {i}, row {y}"
+                );
+            }
         }
-        let want = std::fs::read(out.join(format!("{i}.raw"))).unwrap();
-        if &want != got {
-            let first = want.iter().zip(got).position(|(a, b)| a != b).unwrap_or(0);
-            std::fs::write(tmp.join(format!("rust-{i}.raw")), got).unwrap();
-            panic!(
-                "frame {i} differs from byte {first} (row {}); frames in {}",
-                first / (720 * 4),
-                tmp.display()
-            );
+        if !rows.is_empty() {
+            assert!(want != *got, "missing Rust enhancement on frame {i}");
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);
@@ -658,7 +697,7 @@ fn pages_render_like_python() {
 
 /// The Python rollback stays scan-only; the Rust page offers pairing. Runs without fonts.
 #[test]
-fn bluetooth_page_is_the_only_deliberate_difference() {
+fn python_bluetooth_rollback_remains_scan_only() {
     let py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../rootfs/overlay/usr/lib/i14ui/app.py");
     let py = std::fs::read_to_string(py).unwrap();

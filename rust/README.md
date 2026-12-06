@@ -9,7 +9,7 @@ image integration and device acceptance.
 | `i14-sys` | the only place with `unsafe`: framebuffer, evdev, pty, getrandom, uname |
 | `i14-probe` | read-only check of Rust's runtime and those interfaces on the phone |
 | `i14-config` | the shared settings file (`ui.json`, PIN) and the charge guard's status file |
-| `i14-ui` | the interface (`i14-ui` binary) and the boot splash (`i14-splash` binary) |
+| `i14-ui` | the touch interface (`i14-ui`), boot splash (`i14-splash`) and optional web dashboard (`i14-web`) |
 | `i14-power` | the charge guard (`i14-battery-guard`, service `i14-power`) |
 | `i14-cpufreq` | the screen-off CPU clock policy (`i14-cpufreq`) |
 | `i14-netwatch` | the Wi-Fi watchdog (`i14-netwatch`) |
@@ -25,6 +25,12 @@ Rust uses `/usr/libexec/i14-rs/` and an `i14_impl` setting per migrated service.
 `rootfs/rust-bin/` directory for that future integration. Compare binary hashes
 using the same package set: building one package alone can select different Cargo
 features, such as `serde_json`'s `float_roundtrip` from `i14-power`.
+
+To use the optional dashboard, install the staged `i14-web` at
+`/usr/libexec/i14-rs/i14-web`, provision the token described in
+[`/etc/conf.d/i14-web`](../rootfs/overlay/etc/conf.d/i14-web), then run
+`rc-service i14-web start`. Enable it at boot with `rc-update add i14-web default`
+only if desired.
 
 The pixel parity tests compare with the Python sources in `rootfs/overlay` and need
 `python3` and `I14_FONTS` set to a directory with the phone's Terminus fonts

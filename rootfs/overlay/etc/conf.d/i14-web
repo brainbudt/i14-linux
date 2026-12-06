@@ -1,0 +1,9 @@
+# The safest way to access the dashboard is to keep it on loopback and use SSH:
+#   ssh -L 8080:127.0.0.1:8080 root@172.16.42.1
+# Then open http://127.0.0.1:8080/ on the SSH client.
+I14_WEB_BIND="127.0.0.1:8080"
+
+# Put a random token in this file on the phone and restrict it to the owner (0600).
+I14_WEB_TOKEN_FILE="/mnt/data/media/0/i14-linux/web.token"
+# Set to yes only for explicitly unauthenticated loopback access.
+I14_WEB_ALLOW_UNAUTHENTICATED=no
